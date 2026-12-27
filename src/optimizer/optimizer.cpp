@@ -4305,6 +4305,13 @@ void Optimizer::restore()
     _is_optimized = false;
 }
 
+bool Optimizer::refresh_session(const std::string& game_path)
+{
+    const std::lock_guard<std::recursive_mutex> lock(_state_mutex);
+    restore();
+    return !recovery_blocked() && optimize(game_path, false);
+}
+
 bool Optimizer::is_optimized() const { return _is_optimized; }
 bool Optimizer::has_game_process() const { return _game_process != nullptr; }
 DWORD Optimizer::game_pid() const { return _game_pid; }

@@ -8,6 +8,7 @@ WINDRES = windres
 WINDRES_CPP := $(shell cygpath -m "$$(command -v gcc)")
 
 CXXFLAGS = -Wall -Wextra -Werror -std=c++17 -MMD -MP \
+	-D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DNTDDI_VERSION=0x0A000008 \
 	-O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fno-strict-aliasing \
 	-Iincludes \
 	-Iincludes/ui \

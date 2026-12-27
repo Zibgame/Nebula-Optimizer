@@ -32,6 +32,9 @@ public:
     // An empty path applies system/session optimizations without launching a game.
     bool optimize(const std::string& game_path, bool launch_if_missing = true);
     void restore();
+    // Rebuilds the active session after a live tweak change. Never restarts the
+    // network adapter, services or display while the game is running.
+    bool refresh_session(const std::string& game_path);
     bool is_game_active(const std::string& game_path) const;
     bool restoration_succeeded() const;
     bool recovery_blocked() const;
