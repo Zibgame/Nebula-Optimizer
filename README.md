@@ -9,14 +9,14 @@ MinGW, Make and the source tree are needed to build it, not to run it.
 Windows will request administrator approval. Profiles, tweak preferences and
 recovery files are created under `%LOCALAPPDATA%\NebulaOptimizer`.
 Existing profiles beside an older copy of Nebula are imported without replacing
-profiles already stored there. `PresentMon.exe` is optional and is needed only
-for the `P` capture feature.
+profiles already stored there. No external runtime or telemetry executable is
+required.
 
 1. Run `Nebula-Optimizer.exe` and approve the Windows UAC prompt.
    On startup, Nebula closes older instances from the same directory and restores their session before starting a new one.
 2. Create or select a profile. Nebula checks the active profile every 2.5 seconds and attaches when the actual game process starts. It restores temporary settings when the game exits.
 3. Use Up/Down or `J/K` on the home screen and press Enter to play, manage profiles, optimize Windows, or scan. Esc hides Nebula to the notification area. The same navigation selects profiles, background applications, and confirmation choices. During a session, hover over a category or press Left/Right or `H/L` to switch, use Up/Down or `J/K` to select a tweak, and press Enter to toggle it. The `Saved` tab lists durable settings. Press Tab to focus the compact action bar, then use arrows or `H/J/K/L` and Enter for Save, Reapply, Capture, A/B test, Tray, or Stop. Esc returns to the tweaks; Esc again collapses them. Enter reopens them. The old single-key shortcuts still work, but are not required.
-4. Optional: place the official `PresentMon.exe` next to Nebula (or on `PATH`). `Capture` measures one 10-second pass. `A/B test` performs three baseline and three optimized passes after warm-up and saves `%LOCALAPPDATA%\NebulaOptimizer\benchmark-last.json`. No capture runs in the background by default.
+4. `Capture` starts one native 10-second ETW pass. `A/B test` performs five baseline and five optimized passes after warm-up and saves `%LOCALAPPDATA%\NebulaOptimizer\benchmark-last.json`. No capture runs during a normal session.
 
 In the session's `Apps` carousel, select `Close apps` and press Enter to add a
 running application or its exact `.exe` path. Apps added during a session are
@@ -39,7 +39,7 @@ Registry values, power plan, and changed process priorities are journaled at `%L
 Before the first optimization, Nebula offers an explicit baseline scan. That
 scan becomes the restoration reference for every readable durable setting;
 unknown targets are never guessed. See [docs/RESTORATION.md](docs/RESTORATION.md)
-for the complete 60-tweak restoration map.
+for the complete 75-tweak restoration map.
 
 Tweak choices are saved at `%LOCALAPPDATA%\NebulaOptimizer\tweaks.json`. During an active game, a change restores and reapplies the session; while waiting for Fortnite to start, the change takes effect next session. Optional Game Bar shortcut tweaks start off because they can interfere with recording controls.
 
@@ -66,7 +66,7 @@ replaces the restoration reference with a fresh snapshot. If you unpin a setting
 in `saved-dismissed.json` and will not import it again automatically. A later
 manual `S` can save it again.
 
-The 60 session controls are grouped into six categories plus the `Saved` tab. The extra controls
+The 75 session controls are grouped into seven categories plus the `Saved` tab. The extra controls
 cover experimental core parking and AC CPU minimum state, AC Wi-Fi performance,
 diagnostic USB selective suspend, optional accessibility hotkeys, FilterKeys
 fast repeat and keyboard repeat controls. Mouse acceleration, sensitivity,

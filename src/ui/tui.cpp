@@ -17,12 +17,15 @@
 #include <cwchar>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <psapi.h>
 #include <shellapi.h>
 #include <sstream>
 #include <thread>
 #include <vector>
 #include <windows.h>
+#include <evntrace.h>
+#include <tdh.h>
 
 namespace {
 
@@ -30,15 +33,18 @@ int box_width = 68;
 int box_margin = 2;
 constexpr const char* TWEAK_CATEGORIES[] = {
     "CPU & Power", "GPU & Display", "Memory", "Background",
-    "Input & Capture", "Network", "Saved"
+    "Input & Capture", "Network", "Storage", "Saved"
 };
 constexpr const char* TWEAK_TABS[] = {
-    "CPU", "GPU", "RAM", "Apps", "Input", "Net", "Saved"
+    "CPU", "GPU", "RAM", "Apps", "Input", "Net", "Disk", "Saved"
 };
 constexpr size_t CLOSE_APPS_ROW = static_cast<size_t>(-1);
 
 enum class MenuKey { None, Up, Down, Left, Right, Select, Back };
 enum class SessionAction { ApplyAll, Save, Reapply, Capture, Benchmark, Tray, Stop };
+
+constexpr GUID NEBULA_SYSTEM_TRACE_GUID = {0x9e814aad, 0x3204, 0x11d2,
+    {0x9a,0x82,0x00,0x60,0x08,0xa8,0x69,0x39}};
 
 void wait_for_menu_key(DWORD timeout)
 {
@@ -425,6 +431,30 @@ std::string benchmark_comparison(const std::vector<PresentMonMetrics>& before,
     return out.str();
 }
 
+bool benchmark_passed(const std::vector<PresentMonMetrics>& before,
+                      const std::vector<PresentMonMetrics>& after)
+{
+    if (before.size() < 5 || after.size() < 5) return false;
+    double before_p95 = 0.0, after_p95 = 0.0;
+    double before_p99 = 0.0, after_p99 = 0.0;
+    size_t before_stutters = 0, after_stutters = 0;
+    for (const auto& run : before) {
+        if (!run.frame.samples || run.events_lost) return false;
+        before_p95 += run.frame.p95;
+        before_p99 += run.frame.p99;
+        before_stutters += run.stutters;
+    }
+    for (const auto& run : after) {
+        if (!run.frame.samples || run.events_lost) return false;
+        after_p95 += run.frame.p95;
+        after_p99 += run.frame.p99;
+        after_stutters += run.stutters;
+    }
+    return after_p95 <= before_p95 * 1.01 &&
+           after_p99 <= before_p99 * 1.02 &&
+           after_stutters <= before_stutters;
+}
+
 void save_benchmark_report(const std::vector<PresentMonMetrics>& before,
                            const std::vector<PresentMonMetrics>& after,
                            const std::vector<Optimizer::TweakSetting>& settings,
@@ -486,7 +516,11 @@ void save_benchmark_report(const std::vector<PresentMonMetrics>& before,
                 {"frame_p99_ms", run.frame.p99}, {"average_fps", run.average_fps},
                 {"one_percent_low_fps", run.one_percent_low_fps},
                 {"frame_cv_percent", run.frame_cv_percent}, {"stutters", run.stutters},
-                {"cpu_mean_ms", run.cpu.mean}, {"gpu_mean_ms", run.gpu.mean}};
+                {"cpu_mean_ms", run.cpu.mean}, {"gpu_mean_ms", run.gpu.mean},
+                {"dpc_events", run.dpc_events}, {"isr_events", run.isr_events},
+                {"context_switches", run.context_switches},
+                {"hard_faults", run.hard_faults}, {"disk_events", run.disk_events},
+                {"events_lost", run.events_lost}};
         };
         report["before"] = nlohmann::json::array();
         report["after"] = nlohmann::json::array();
@@ -511,103 +545,95 @@ ULONGLONG ticks(const FILETIME& time)
            time.dwLowDateTime;
 }
 
-class LatencyCapture {
+class NativeLatencyCapture {
 public:
-    ~LatencyCapture()
-    {
-        if (_process) {
-            if (WaitForSingleObject(_process, 0) == WAIT_TIMEOUT) {
-                TerminateProcess(_process, 0);
-                WaitForSingleObject(_process, 1000);
-            }
-            CloseHandle(_process);
-        }
-        remove_capture_file();
-    }
+    ~NativeLatencyCapture() { stop(); }
 
     bool start(DWORD pid)
     {
-        if (!pid || _process)
-            return false;
-        char module[MAX_PATH * 4]{};
-        const DWORD module_length = GetModuleFileNameA(nullptr, module,
-                                                       sizeof(module));
-        if (!module_length || module_length >= sizeof(module)) {
-            _status = "Nebula path unavailable";
-            return false;
-        }
-        std::filesystem::path executable =
-            std::filesystem::path(module).parent_path() / "PresentMon.exe";
-        if (!std::filesystem::exists(executable)) {
-            char found[MAX_PATH * 4]{};
-            const DWORD length = SearchPathA(nullptr, "PresentMon.exe", nullptr,
-                                             sizeof(found), found, nullptr);
-            if (!length || length >= sizeof(found)) {
-                _status = "PresentMon.exe not found";
-                return false;
-            }
-            executable = found;
-        }
-        char local[MAX_PATH]{};
-        const DWORD local_length = GetEnvironmentVariableA("LOCALAPPDATA", local,
-                                                          sizeof(local));
-        if (!local_length || local_length >= sizeof(local)) {
-            _status = "AppData unavailable";
-            return false;
-        }
-        const std::filesystem::path directory =
-            std::filesystem::path(local) / "NebulaOptimizer";
-        try {
-            std::filesystem::create_directories(directory);
-        } catch (...) {
-            _status = "Capture folder unavailable";
+        if (!pid || running()) return false;
+        _pid = pid;
+        _timestamps.clear();
+        _dpc_events = 0;
+        _isr_events = 0;
+        _context_switches = 0;
+        _hard_faults = 0;
+        _disk_events = 0;
+        _events_lost = 0;
+        _result_ready = false;
+        _started_at = GetTickCount64();
+        _session_name = "NebulaEtw-" + std::to_string(GetCurrentProcessId()) +
+                        "-" + std::to_string(_started_at);
+        _properties.assign(sizeof(EVENT_TRACE_PROPERTIES) +
+                            _session_name.size() + 1, 0);
+        auto* properties = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(
+            _properties.data());
+        properties->Wnode.BufferSize = static_cast<ULONG>(_properties.size());
+        properties->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        properties->Wnode.ClientContext = 1;
+        properties->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        properties->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        ULONG result = StartTraceA(&_session, _session_name.c_str(), properties);
+        if (result != ERROR_SUCCESS) {
+            _session = 0;
+            _status = "Native ETW could not start";
             return false;
         }
-        _csv_path = (directory /
-            ("presentmon-" + std::to_string(pid) + "-" +
-             std::to_string(GetTickCount64()) + ".csv")).string();
-        const std::string command = "\"" + executable.string() +
-            "\" --process_id " + std::to_string(pid) +
-            " --output_file \"" + _csv_path +
-            "\" --no_console_stats --timed 10 --terminate_after_timed";
-        std::vector<char> mutable_command(command.begin(), command.end());
-        mutable_command.push_back('\0');
-        STARTUPINFOA startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION child{};
-        if (!CreateProcessA(executable.string().c_str(), mutable_command.data(),
-                            nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                            nullptr, nullptr, &startup, &child)) {
-            _status = "PresentMon could not start";
-            remove_capture_file();
+        static const GUID dxgi = {0xca11c036, 0x0102, 0x4a2d,
+            {0xa6,0xad,0xf0,0x3c,0xfe,0xd5,0xd3,0xc9}};
+        result = EnableTraceEx2(_session, &dxgi, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_VERBOSE, ~0ULL, 0, 0, nullptr);
+        if (result != ERROR_SUCCESS) {
+            stop();
+            _status = "DXGI ETW provider unavailable";
             return false;
         }
-        CloseHandle(child.hThread);
-        _process = child.hProcess;
-        _status = "Capturing input-to-display (10 s)";
+        const ULONGLONG system_keywords = EVENT_TRACE_FLAG_DPC |
+            EVENT_TRACE_FLAG_INTERRUPT | EVENT_TRACE_FLAG_CSWITCH |
+            EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS | EVENT_TRACE_FLAG_DISK_IO;
+        EnableTraceEx2(_session, &NEBULA_SYSTEM_TRACE_GUID,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION,
+            system_keywords, 0, 0, nullptr);
+        EVENT_TRACE_LOGFILEA logfile{};
+        logfile.LoggerName = const_cast<char*>(_session_name.c_str());
+        logfile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME |
+                                   PROCESS_TRACE_MODE_EVENT_RECORD |
+                                   PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+        logfile.EventRecordCallback = &NativeLatencyCapture::on_event;
+        logfile.Context = this;
+        _trace = OpenTraceA(&logfile);
+        if (_trace == INVALID_PROCESSTRACE_HANDLE) {
+            _trace = 0;
+            stop();
+            _status = "Native ETW trace unavailable";
+            return false;
+        }
+        QueryPerformanceFrequency(&_frequency);
+        _active.store(true);
+        _capture_pending = true;
+        _worker = std::thread([this] {
+            TRACEHANDLE trace = _trace;
+            ProcessTrace(&trace, 1, nullptr, nullptr);
+            _active.store(false);
+        });
+        _status = "Capturing frame pacing with native ETW (10 s)";
         return true;
     }
 
     void poll()
     {
-        if (!_process)
-            return;
-        DWORD code = STILL_ACTIVE;
-        if (!GetExitCodeProcess(_process, &code) || code == STILL_ACTIVE)
-            return;
-        CloseHandle(_process);
-        _process = nullptr;
-        if (code != 0) {
-            _status = "PresentMon capture failed";
-            remove_capture_file();
-            return;
+        if (_capture_pending &&
+            (!(_active.load()) || GetTickCount64() - _started_at >= 10000)) {
+            stop_trace();
+            if (_worker.joinable()) _worker.join();
+            close_consumer();
+            build_result();
+            _capture_pending = false;
         }
-        read_result();
-        remove_capture_file();
     }
 
+    bool running() const { return _capture_pending; }
     const std::string& status() const { return _status; }
-    bool running() const { return _process != nullptr; }
     bool take_result(PresentMonMetrics& result)
     {
         if (!_result_ready) return false;
@@ -617,26 +643,163 @@ public:
     }
 
 private:
-    void remove_capture_file()
+    static VOID WINAPI on_event(PEVENT_RECORD record)
     {
-        if (!_csv_path.empty()) {
-            DeleteFileA(_csv_path.c_str());
-            _csv_path.clear();
+        auto* self = static_cast<NativeLatencyCapture*>(record->UserContext);
+        if (!self) return;
+        if (IsEqualGUID(record->EventHeader.ProviderId, NEBULA_SYSTEM_TRACE_GUID)) {
+            switch (record->EventHeader.EventDescriptor.Opcode) {
+            case 0x42: ++self->_dpc_events; break;
+            case 0x43: ++self->_isr_events; break;
+            case 0x24: ++self->_context_switches; break;
+            case EVENT_TRACE_TYPE_MM_HPF: ++self->_hard_faults; break;
+            case EVENT_TRACE_TYPE_IO_READ:
+            case EVENT_TRACE_TYPE_IO_WRITE: ++self->_disk_events; break;
+            default: break;
+            }
+            return;
+        }
+        if (record->EventHeader.ProcessId != self->_pid) return;
+        ULONG bytes = 0;
+        if (TdhGetEventInformation(record, 0, nullptr, nullptr, &bytes) !=
+            ERROR_INSUFFICIENT_BUFFER || !bytes) return;
+        std::vector<unsigned char> storage(bytes);
+        auto* info = reinterpret_cast<PTRACE_EVENT_INFO>(storage.data());
+        if (TdhGetEventInformation(record, 0, nullptr, info, &bytes) !=
+            ERROR_SUCCESS) return;
+        std::wstring event_name;
+        for (ULONG offset : {info->TaskNameOffset, info->OpcodeNameOffset}) {
+            if (!offset || offset >= bytes) continue;
+            const wchar_t* name = reinterpret_cast<const wchar_t*>(
+                storage.data() + offset);
+            if (!event_name.empty()) event_name += L'_';
+            event_name += name;
+        }
+        if (event_name.find(L"Present_Start") == std::wstring::npos &&
+            event_name.find(L"PresentStart") == std::wstring::npos)
+            return;
+        std::lock_guard<std::mutex> lock(self->_mutex);
+        self->_timestamps.push_back(record->EventHeader.TimeStamp.QuadPart);
+    }
+
+    void stop_trace()
+    {
+        if (_session) {
+            auto* properties = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(
+                _properties.data());
+            ControlTraceA(_session, _session_name.c_str(), properties,
+                          EVENT_TRACE_CONTROL_STOP);
+            _events_lost = properties->EventsLost;
+            _session = 0;
         }
     }
 
-    void read_result()
+    void close_consumer()
     {
-        _last_result = parse_presentmon_file(_csv_path);
+        if (_trace) {
+            CloseTrace(_trace);
+            _trace = 0;
+        }
+    }
+
+    void stop()
+    {
+        stop_trace();
+        if (_worker.joinable()) _worker.join();
+        close_consumer();
+        _active.store(false);
+        _capture_pending = false;
+    }
+
+    void build_result()
+    {
+        std::vector<LONGLONG> timestamps;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            timestamps = _timestamps;
+        }
+        std::vector<double> intervals;
+        if (_frequency.QuadPart > 0) {
+            for (size_t index = 1; index < timestamps.size(); ++index) {
+                const double milliseconds = 1000.0 *
+                    static_cast<double>(timestamps[index] - timestamps[index - 1]) /
+                    static_cast<double>(_frequency.QuadPart);
+                if (milliseconds >= 0.5 && milliseconds <= 1000.0)
+                    intervals.push_back(milliseconds);
+            }
+        }
+        _last_result = metrics_from_frame_intervals(intervals,
+            static_cast<double>(GetTickCount64() - _started_at) / 1000.0);
+        _last_result.dpc_events = _dpc_events.load();
+        _last_result.isr_events = _isr_events.load();
+        _last_result.context_switches = _context_switches.load();
+        _last_result.hard_faults = _hard_faults.load();
+        _last_result.disk_events = _disk_events.load();
+        _last_result.events_lost = _events_lost;
         _result_ready = true;
         _status = presentmon_compact_text(_last_result);
     }
 
-    HANDLE _process = nullptr;
-    std::string _csv_path;
-    std::string _status = "Input-to-display: not measured";
+    DWORD _pid = 0;
+    ULONGLONG _started_at = 0;
+    TRACEHANDLE _session = 0;
+    TRACEHANDLE _trace = 0;
+    std::string _session_name;
+    std::vector<unsigned char> _properties;
+    std::thread _worker;
+    std::atomic<bool> _active{false};
+    LARGE_INTEGER _frequency{};
+    std::mutex _mutex;
+    std::vector<LONGLONG> _timestamps;
     PresentMonMetrics _last_result{};
     bool _result_ready = false;
+    bool _capture_pending = false;
+    std::string _status = "Frame pacing: not measured";
+    std::atomic<size_t> _dpc_events{0};
+    std::atomic<size_t> _isr_events{0};
+    std::atomic<size_t> _context_switches{0};
+    std::atomic<size_t> _hard_faults{0};
+    std::atomic<size_t> _disk_events{0};
+    ULONG _events_lost = 0;
+};
+
+class SelfCompetitionQos {
+public:
+    SelfCompetitionQos()
+    {
+        _priority = GetPriorityClass(GetCurrentProcess());
+        _throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        _throttling_known = GetProcessInformation(GetCurrentProcess(),
+            ProcessPowerThrottling, &_throttling, sizeof(_throttling)) != FALSE;
+    }
+    ~SelfCompetitionQos() { set_background(false); }
+
+    void set_background(bool background)
+    {
+        if (background == _background) return;
+        if (background) {
+            SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+            if (_throttling_known) {
+                PROCESS_POWER_THROTTLING_STATE eco = _throttling;
+                eco.ControlMask |= PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+                eco.StateMask |= PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+                SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                                      &eco, sizeof(eco));
+            }
+        } else {
+            if (_priority) SetPriorityClass(GetCurrentProcess(), _priority);
+            if (_throttling_known)
+                SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                                      &_throttling, sizeof(_throttling));
+        }
+        _background = background;
+    }
+
+private:
+    DWORD _priority = 0;
+    PROCESS_POWER_THROTTLING_STATE _throttling{};
+    bool _throttling_known = false;
+    bool _background = false;
 };
 
 } // namespace
@@ -1359,7 +1522,8 @@ void Tui::optimization_monitor_screen()
                                ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE);
     HWND console_window = GetConsoleWindow();
     TrayIcon& tray = *_tray;
-    LatencyCapture latency;
+    NativeLatencyCapture latency;
+    SelfCompetitionQos self_qos;
     enum class BenchmarkStage { Idle, BaselineWarmup, BaselineCapture,
                                 OptimizedWarmup, OptimizedCapture };
     BenchmarkStage benchmark_stage = BenchmarkStage::Idle;
@@ -1445,9 +1609,11 @@ void Tui::optimization_monitor_screen()
         }
 
         if (console_window && !IsWindowVisible(console_window)) {
+            self_qos.set_background(true);
             Sleep(1500);
             continue;
         }
+        self_qos.set_background(false);
         latency.poll();
         PresentMonMetrics completed{};
         if (benchmark_stage != BenchmarkStage::Idle && latency.take_result(completed)) {
@@ -1468,17 +1634,21 @@ void Tui::optimization_monitor_screen()
             } else if (benchmark_stage == BenchmarkStage::OptimizedCapture) {
                 benchmark_after.push_back(completed);
                 ++benchmark_run;
-                if (benchmark_run >= 3) {
+                if (benchmark_run >= 5) {
                     benchmark_status = benchmark_comparison(benchmark_before, benchmark_after);
                     save_benchmark_report(benchmark_before, benchmark_after,
                         _optimizer.tweak_settings(), _optimizer.failed_tweaks());
+                    const bool passed = benchmark_passed(benchmark_before,
+                                                         benchmark_after);
+                    _optimizer.record_local_validation(passed);
+                    benchmark_status += passed ? "  validated" : "  not validated";
                     benchmark_stage = BenchmarkStage::Idle;
                 } else {
                     _optimizer.restore();
                     benchmark_stage = BenchmarkStage::BaselineWarmup;
                     benchmark_deadline = GetTickCount64() + 5000;
                     benchmark_status = "A/B: baseline warm-up " +
-                        std::to_string(benchmark_run + 1) + "/3";
+                        std::to_string(benchmark_run + 1) + "/5";
                 }
             }
         }
@@ -1487,14 +1657,14 @@ void Tui::optimization_monitor_screen()
             if (latency.start(benchmark_pid)) {
                 benchmark_stage = BenchmarkStage::BaselineCapture;
                 benchmark_status = "A/B: baseline capture " +
-                    std::to_string(benchmark_run + 1) + "/3";
+                    std::to_string(benchmark_run + 1) + "/5";
             }
         } else if (benchmark_stage == BenchmarkStage::OptimizedWarmup &&
                    GetTickCount64() >= benchmark_deadline) {
             if (latency.start(benchmark_pid)) {
                 benchmark_stage = BenchmarkStage::OptimizedCapture;
                 benchmark_status = "A/B: optimized capture " +
-                    std::to_string(benchmark_run + 1) + "/3";
+                    std::to_string(benchmark_run + 1) + "/5";
             }
         }
 
@@ -1626,10 +1796,16 @@ void Tui::optimization_monitor_screen()
                 category_tweaks[selected_tweak] != CLOSE_APPS_ROW) {
                 const auto& selected = settings[category_tweaks[selected_tweak]];
                 if (selected.durable.base) marker = "   BASE";
+                else if (selected.needs_validation)
+                    marker = "   NEEDS VALIDATION";
                 else if (selected.status == Optimizer::TweakStatus::Skipped)
                     marker = "   NO TARGET";
                 else if (selected.status == Optimizer::TweakStatus::Unsupported)
                     marker = "   UNSUPPORTED";
+                else if (selected.status == Optimizer::TweakStatus::AccessDenied)
+                    marker = "   ACCESS DENIED";
+                else if (selected.status == Optimizer::TweakStatus::Failed)
+                    marker = "   FAILED";
                 else if (selected.status == Optimizer::TweakStatus::RestartRequired)
                     marker = "   RESTART";
             }
@@ -1960,7 +2136,7 @@ void Tui::optimization_monitor_screen()
                     _optimizer.restore();
                     benchmark_stage = BenchmarkStage::BaselineWarmup;
                     benchmark_deadline = GetTickCount64() + 5000;
-                    benchmark_status = "A/B: baseline warm-up 1/3";
+                    benchmark_status = "A/B: baseline warm-up 1/5";
                     break;
                 } else if ((key == 'm' || key == 'M') && console_window) {
                     ShowWindow(console_window, SW_HIDE);

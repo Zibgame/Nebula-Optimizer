@@ -20,7 +20,7 @@ int main()
     {
         Optimizer optimizer;
         const auto settings = optimizer.tweak_settings();
-        okay = settings.size() == 60 && settings.front().enabled &&
+        okay = settings.size() == 75 && settings.front().enabled &&
                !settings[15].enabled && settings[23].enabled &&
                !settings[24].enabled && settings[36].enabled &&
                !settings[37].enabled && settings[38].enabled &&
@@ -33,7 +33,7 @@ int main()
                settings[51].enabled && settings[52].enabled &&
                settings[53].enabled && !settings[54].enabled &&
                !settings[55].enabled && settings[56].enabled &&
-               !settings[57].enabled && !settings[58].enabled &&
+               settings[57].enabled && !settings[58].enabled &&
                !settings[59].enabled &&
                settings[36].category == "Memory";
         okay = optimizer.toggle_tweak(0) && okay;
@@ -51,10 +51,15 @@ int main()
     {
         Optimizer optimizer;
         const auto settings = optimizer.tweak_settings();
-        bool all_enabled = true;
-        for (const auto& setting : settings)
-            all_enabled = all_enabled && setting.enabled;
-        okay = all_enabled && settings[41].value == "15 ms" &&
+        bool safe_enabled = true;
+        for (size_t index = 0; index < settings.size(); ++index) {
+            if (TWEAK_CATALOG[index].apply_all &&
+                TWEAK_CATALOG[index].evidence != EvidenceTier::Diagnostic)
+                safe_enabled = safe_enabled && settings[index].enabled;
+        }
+        okay = safe_enabled && settings[57].enabled &&
+               settings[60].enabled && settings[74].enabled &&
+               settings[41].value == "15 ms" &&
                settings[44].value == "95%" && okay;
     }
     std::filesystem::remove_all(std::filesystem::path(unique));

@@ -8,12 +8,16 @@ WINDRES = windres
 WINDRES_CPP := $(shell cygpath -m "$$(command -v gcc)")
 
 CXXFLAGS = -Wall -Wextra -Werror -std=c++17 -MMD -MP \
+	-O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fno-strict-aliasing \
 	-Iincludes \
 	-Iincludes/ui \
 	-Iincludes/json \
 	-Iincludes/optimizer
 
-LDFLAGS = -static -static-libgcc -static-libstdc++ -lwinmm -lpdh -ladvapi32 -lshell32 -lpsapi -lpowrprof -lole32 -liphlpapi -lws2_32 -lcfgmgr32
+LDFLAGS = -static -static-libgcc -static-libstdc++ \
+	-Wl,--dynamicbase,--nxcompat,--high-entropy-va \
+	-lwinmm -lpdh -ladvapi32 -lshell32 -lpsapi -lpowrprof -lole32 -loleaut32 \
+	-luuid -ltdh -liphlpapi -lws2_32 -lcfgmgr32
 
 ICON = src/image/icon/other.ico
 MANIFEST = nebula_optimizer.manifest
@@ -32,7 +36,10 @@ SRC = \
 OBJ = $(patsubst $(SRC_DIR)/%.cpp,$(OBJ_DIR)/%.o,$(SRC))
 -include $(OBJ:.o=.d)
 
-all: $(NAME)
+all: $(NAME) hash
+
+hash: $(NAME)
+	@sha256sum "$(NAME)" > "$(NAME).sha256"
 
 stop-nebula:
 	@powershell.exe -NoProfile -Command "\$$items=Get-CimInstance Win32_Process -Filter \"Name='$(NAME)'\" -ErrorAction SilentlyContinue; \$$items | Where-Object { \$$_.CommandLine -notmatch '--watchdog' } | ForEach-Object { Stop-Process -Id \$$_.ProcessId -Force -ErrorAction SilentlyContinue }; \$$limit=(Get-Date).AddSeconds(15); while ((Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension('$(NAME)')) -ErrorAction SilentlyContinue) -and (Get-Date) -lt \$$limit) { Start-Sleep -Milliseconds 100 }"
@@ -95,4 +102,9 @@ test-power-qos:
 	obj/test_power_qos.exe
 	@for i in 1 2 3 4 5; do rm -f obj/test_power_qos.exe && break; sleep 1; done
 
-.PHONY: all stop-nebula clean fclean re test-preferences test-navigation test-saved-scan test-tui-view test-background-apps test-presentmon test-power-qos
+test-catalog:
+	$(CXX) $(CXXFLAGS) tests/test_catalog.cpp $(LDFLAGS) -o obj/test_catalog.exe
+	obj/test_catalog.exe
+	@for i in 1 2 3 4 5; do rm -f obj/test_catalog.exe && break; sleep 1; done
+
+.PHONY: all hash stop-nebula clean fclean re test-preferences test-navigation test-saved-scan test-tui-view test-background-apps test-presentmon test-power-qos test-catalog

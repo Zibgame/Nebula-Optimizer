@@ -5,6 +5,7 @@
 #include <vector>
 #include <mutex>
 #include <memory>
+#include <unordered_map>
 #include <windows.h>
 #include "saved_tweaks.hpp"
 #include "tweak_catalog.hpp"
@@ -23,6 +24,7 @@ public:
         SavedTweaks::Info durable;
         std::string value;
         bool adjustable = false;
+        bool needs_validation = false;
     };
     Optimizer();
     ~Optimizer();
@@ -49,6 +51,7 @@ public:
     bool toggle_tweak(size_t index);
     bool enable_all_tweaks();
     bool adjust_tweak_value(size_t index, int direction);
+    bool record_local_validation(bool passed);
     bool scan_saved(const std::string& game_path);
     bool has_baseline_scan(const std::string& game_path = {}) const;
     bool save_tweak(size_t index, const std::string& game_path,
@@ -92,6 +95,7 @@ private:
         DWORD applied_throttling_control;
         DWORD applied_memory_priority;
         bool applied_boost_disabled;
+        bool adaptive = false;
     };
 
     struct PowerSettingState {
@@ -137,9 +141,6 @@ private:
         UINT speed = 0;
         UINT speed_applied = 0;
         bool speed_touched = false;
-        std::array<int, 3> mouse{};
-        std::array<int, 3> mouse_applied{};
-        bool mouse_touched = false;
     };
 
     struct AdvancedProcessState {
@@ -151,6 +152,7 @@ private:
         ULONG applied_io_priority = 0;
         bool cpu_sets_touched = false;
         bool io_touched = false;
+        bool adaptive = false;
     };
 
     struct ServiceState {
@@ -160,11 +162,30 @@ private:
         bool touched = false;
     };
 
+    struct AdaptiveSample {
+        ULONGLONG created_at = 0;
+        ULONGLONG cpu_time = 0;
+        ULONGLONG io_bytes = 0;
+        ULONGLONG sampled_at = 0;
+        unsigned cpu_strikes = 0;
+        unsigned io_strikes = 0;
+        unsigned calm_strikes = 0;
+    };
+
     struct DnsState {
         GUID interface_id{};
         std::wstring original;
         std::wstring applied;
         bool touched = false;
+    };
+
+    struct DesktopState {
+        bool animations_touched = false;
+        bool animations_original = false;
+        bool animations_applied = false;
+        bool slideshow_touched = false;
+        bool slideshow_original = false;
+        bool slideshow_applied = false;
     };
 
     bool snapshot_registry(HKEY root, const char* path, const char* name,
@@ -189,6 +210,8 @@ private:
     bool restore_session_power_plan();
     void optimize_display_refresh(DWORD game_pid = 0);
     bool restore_display();
+    void optimize_desktop_effects();
+    bool restore_desktop_effects();
     void optimize_accessibility_hotkeys();
     bool restore_accessibility_hotkeys();
     void optimize_input_tuning();
@@ -196,8 +219,11 @@ private:
     void optimize_advanced_session();
     void tune_advanced_game_process(HANDLE process, DWORD pid);
     void tune_background_io();
+    void run_adaptive_guards();
+    void restore_adaptive_process(DWORD pid, ULONGLONG created_at);
     bool restore_advanced_processes();
     bool restore_services();
+    bool restore_service(const char* name);
     bool pause_service(const char* name, size_t tweak);
     void request_timer_resolution();
     void release_timer_resolution();
@@ -209,6 +235,10 @@ private:
     void record(bool success, const char* label);
     bool save_preferences() const;
     void load_preferences();
+    void load_validation();
+    bool save_validation() const;
+    bool locally_validated(size_t index) const;
+    std::string hardware_fingerprint() const;
     bool enabled(size_t index) const;
 
     bool _is_optimized;
@@ -221,6 +251,7 @@ private:
     bool _waiting_for_game;
     ULONGLONG _launch_started;
     ULONGLONG _last_helper_scan;
+    ULONGLONG _last_adaptive_scan;
     char _saved_power_plan_guid[64];
     std::string _session_power_plan_guid;
     std::vector<RegistryState> _registry_state;
@@ -232,10 +263,15 @@ private:
     InputTuningState _input_tuning_state{};
     std::vector<AdvancedProcessState> _advanced_processes;
     std::vector<ServiceState> _service_states;
+    std::unordered_map<DWORD, AdaptiveSample> _adaptive_samples;
+    unsigned _sysmain_calm_scans = 0;
     DnsState _dns_state{};
+    DesktopState _desktop_state{};
     std::string _network_device_instance;
     bool _network_restart_needed = false;
     bool _timer_resolution_active = false;
+    ULONG _timer_resolution_requested_100ns = 0;
+    ULONG _timer_resolution_actual_100ns = 0;
     bool _watchdog_started = false;
     DWORD _filter_repeat_ms = 10;
     DWORD _mmcss_reserve_percent = 10;
@@ -248,6 +284,9 @@ private:
     std::string _restoration_status;
     std::string _journal_path;
     std::string _preferences_path;
+    std::string _validation_path;
+    std::string _validation_fingerprint;
+    std::array<bool, TWEAK_COUNT> _locally_validated{};
     std::unique_ptr<SavedTweaks> _saved_tweaks;
     std::array<bool, TWEAK_COUNT> _tweaks_enabled;
     std::array<TweakStatus, TWEAK_COUNT> _tweak_status;

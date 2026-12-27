@@ -28,6 +28,7 @@ constexpr GUID cpu_group = {0x54533251,0x82be,0x4824,{0x96,0xc1,0x47,0xb6,0x0b,0
 constexpr GUID pcie_group = {0x501a4d13,0x42af,0x4429,{0x9f,0xd1,0xa8,0x21,0x8c,0x26,0x8e,0x20}};
 constexpr GUID wifi_group = {0x19cbb8fa,0x5279,0x450e,{0x9f,0xac,0x8a,0x3d,0x5f,0xed,0xd0,0xc1}};
 constexpr GUID usb_group = {0x2a737441,0x1930,0x4402,{0x8d,0x77,0xb2,0xbe,0xbb,0xa3,0x08,0xa3}};
+constexpr GUID disk_group = {0x0012ee47,0x9041,0x4b5d,{0x9b,0x77,0x53,0x5f,0xba,0x8b,0x14,0x42}};
 constexpr GUID settings[] = {
     {0x36687f9e,0xe3a5,0x4dbf,{0xb1,0xdc,0x15,0xeb,0x38,0x1c,0x68,0x63}},
     {0xee12f906,0xd277,0x404b,{0xb6,0xda,0xe5,0xfa,0x1a,0x57,0x6d,0xf5}},
@@ -36,11 +37,15 @@ constexpr GUID settings[] = {
     {0x0cc5b647,0xc1df,0x4637,{0x89,0x1a,0xde,0xc3,0x5c,0x31,0x85,0x84}},
     {0x12bbebe6,0x58d6,0x4636,{0x95,0xbb,0x32,0x17,0xef,0x86,0x7c,0x1a}},
     {0x48e6b7a6,0x50f5,0x4782,{0xa5,0xd4,0x53,0xbb,0x8f,0x07,0xe2,0x26}},
-    {0x893dee8e,0x2bef,0x41e0,{0x89,0xc6,0xb5,0x5d,0x09,0x29,0x96,0x4c}}
+    {0x893dee8e,0x2bef,0x41e0,{0x89,0xc6,0xb5,0x5d,0x09,0x29,0x96,0x4c}},
+    {0x0b2d69d7,0xa2a1,0x449c,{0x96,0x80,0xf9,0x1c,0x70,0x52,0x1c,0x60}},
+    {0xfc95af4d,0x40e7,0x4b6d,{0x83,0x5a,0x56,0xd1,0x31,0xdb,0xc8,0x0e}},
+    {0xdbc9e238,0x6de9,0x49e3,{0x92,0xcd,0x8c,0x2b,0x49,0x46,0xb4,0x72}},
+    {0x6738e2c4,0xe8a5,0x4a42,{0xb1,0x6a,0xe0,0x40,0xe7,0x69,0x75,0x6e}}
 };
 const GUID& group(unsigned kind) {
     return kind == 1 ? pcie_group : kind == 5 ? wifi_group :
-           kind == 6 ? usb_group : cpu_group;
+           kind == 6 ? usb_group : kind >= 8 ? disk_group : cpu_group;
 }
 std::string guid_string(const GUID& guid) {
     wchar_t wide[40]{};
@@ -367,32 +372,15 @@ SavedTweaks::SavedTweaks(const std::string& directory)
       _dismissed_path(directory+"\\saved-dismissed.json"),
       _operation_path(directory+"\\saved-operation.json") {
     load();
-    // One-time cleanup for the short-lived build that exposed mouse
-    // acceleration as a Saved tweak. Restore only when the current value is
-    // still exactly the value Nebula wrote; never overwrite a third-party edit.
+    // Remove legacy metadata without ever reading or writing pointer settings.
     if (!_blocked && _saved.contains("mouse_acceleration_off")) {
-        bool safe=true;
-        try {
-            for (const auto& target:_saved.at("mouse_acceleration_off").at("targets")) {
-                json current;
-                if (!read_target(target,current)) {safe=false; break;}
-                if (equal_value(target,current,target.at("before"))) continue;
-                if (!equal_value(target,current,target.at("desired")) ||
-                    !write_target(target,target.at("before"),nullptr)) {
-                    safe=false; break;
-                }
-            }
-        } catch (...) {safe=false;}
-        if (safe) {
-            _saved.erase("mouse_acceleration_off");
-            _scan.erase("mouse_acceleration_off");
-            _dismissed.erase("mouse_acceleration_off");
-            safe=write(_saved_path,_saved) && write(_scan_path,_scan) &&
-                 write(_dismissed_path,_dismissed);
-        }
-        if (!safe) {
+        _saved.erase("mouse_acceleration_off");
+        _scan.erase("mouse_acceleration_off");
+        _dismissed.erase("mouse_acceleration_off");
+        if (!write(_saved_path,_saved) || !write(_scan_path,_scan) ||
+            !write(_dismissed_path,_dismissed)) {
             _blocked=true;
-            _error="Legacy mouse restore conflicts with an external change";
+            _error="Legacy mouse metadata could not be removed";
         }
     }
     for (size_t i=0;i<_info.size();++i) {
@@ -454,7 +442,8 @@ bool SavedTweaks::targets(size_t index, const std::string& game_path, json& out)
     case 16: out.push_back(dword(user,gamedvr,"VKMToggleRecording",0)); break;
     case 17: out.push_back(dword(user,gamedvr,"VKMSaveHistoricalVideo",0)); break;
     case 18: out.push_back(dword(user,gamedvr,"VKMToggleGameBar",0)); break;
-    case 23: case 24: case 25: case 37: case 38: case 39: case 44: {
+    case 23: case 24: case 25: case 37: case 38: case 39: case 44:
+    case 71: case 72: case 73: {
         GUID* active=nullptr;
         if (PowerGetActiveScheme(nullptr,&active)!=ERROR_SUCCESS || !active) return false;
         const std::string scheme=guid_string(*active); LocalFree(active);
@@ -466,6 +455,9 @@ bool SavedTweaks::targets(size_t index, const std::string& game_path, json& out)
         if (index==38) out.push_back(power(5,0,scheme));
         if (index==39) out.push_back(power(6,0,scheme));
         if (index==44) out.push_back(power(7,_cpu_minimum,scheme));
+        if (index==71) out.push_back(power(8,0,scheme));
+        if (index==72) {out.push_back(power(9,0,scheme)); out.push_back(power(10,0,scheme));}
+        if (index==73) out.push_back(power(11,0,scheme));
         break;
     }
     case 28: {
@@ -516,12 +508,13 @@ bool SavedTweaks::targets(size_t index, const std::string& game_path, json& out)
                        {"desired",{{"servers",utf8(desired)}}}}); break;
     }
     case 46: case 47: case 48: case 49: case 50:
-    case 51: case 52: case 53: {
+    case 51: case 52: case 53: case 74: {
         SavedAdapter adapter;
         if (!saved_active_adapter(adapter)) return false;
         if (index>=46 && index<=50 && adapter.type!=IF_TYPE_ETHERNET_CSMACD)
             return false;
-        if ((index==52 || index==53) && adapter.type!=IF_TYPE_IEEE80211)
+        if ((index==52 || index==53 || index==74) &&
+            adapter.type!=IF_TYPE_IEEE80211)
             return false;
         struct Choice { const char* key; std::vector<std::string> values; };
         std::vector<Choice> choices;
@@ -543,6 +536,9 @@ bool SavedTweaks::targets(size_t index, const std::string& game_path, json& out)
                                 {"MimoPowerSaveMode",{"no smps"}}};
         if (index==53) choices={{"TransmitPower",{"highest","maximum"}},
                                 {"*TransmitPower",{"highest","maximum"}}};
+        if (index==74) choices={{"RoamingAggressiveness",{"lowest","low","minimum"}},
+                                {"RoamAggressiveness",{"lowest","low","minimum"}},
+                                {"*RoamingAggressiveness",{"lowest","low","minimum"}}};
         json target;
         bool found=false;
         for (const Choice& choice:choices)
@@ -552,6 +548,10 @@ bool SavedTweaks::targets(size_t index, const std::string& game_path, json& out)
         if (!found) return false;
         out.push_back(target); break;
     }
+    case 70:
+        out.push_back(dword(user,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            "EnableTransparency",0)); break;
     default: return false;
     }
     return !out.empty();
@@ -625,13 +625,6 @@ bool SavedTweaks::read_target(const json& target, json& value) const {
                               name=="speed" ? SPI_GETKEYBOARDSPEED : 0;
             if (!action || !SystemParametersInfoW(action,0,&setting,0)) return false;
             value={{"value",setting}}; return true;
-        }
-        if (kind=="mouse_acceleration") {
-            int mouse[3]{};
-            if (!SystemParametersInfoW(SPI_GETMOUSE,0,mouse,0)) return false;
-            value={{"threshold1",mouse[0]},{"threshold2",mouse[1]},
-                   {"acceleration",mouse[2]}};
-            return true;
         }
     } catch (...) { return false; }
     return false;
@@ -720,13 +713,6 @@ bool SavedTweaks::write_target(const json& target, const json& value,
             return action && SystemParametersInfoW(action,
                 value.at("value").get<UINT>(),nullptr,
                 SPIF_UPDATEINIFILE|SPIF_SENDCHANGE);
-        }
-        if (kind=="mouse_acceleration") {
-            int mouse[3] = {value.at("threshold1").get<int>(),
-                            value.at("threshold2").get<int>(),
-                            value.at("acceleration").get<int>()};
-            return SystemParametersInfoW(SPI_SETMOUSE,0,mouse,
-                                         SPIF_UPDATEINIFILE|SPIF_SENDCHANGE);
         }
     } catch (...) { return false; }
     return false;

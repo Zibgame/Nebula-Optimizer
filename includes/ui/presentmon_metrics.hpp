@@ -34,6 +34,12 @@ struct PresentMonMetrics {
     double one_percent_low_fps = 0.0;
     double frame_cv_percent = 0.0;
     size_t stutters = 0;
+    size_t dpc_events = 0;
+    size_t isr_events = 0;
+    size_t context_switches = 0;
+    size_t hard_faults = 0;
+    size_t disk_events = 0;
+    size_t events_lost = 0;
 };
 
 inline std::vector<std::string> presentmon_csv_fields(const std::string& line)
@@ -168,6 +174,38 @@ inline PresentMonMetrics parse_presentmon_file(const std::string& path)
     return result;
 }
 
+inline PresentMonMetrics metrics_from_frame_intervals(
+    const std::vector<double>& intervals, double coverage_seconds)
+{
+    PresentMonMetrics result;
+    result.rows = intervals.size();
+    result.valid_frames = intervals.size();
+    result.coverage_seconds = coverage_seconds;
+    result.frame = summarize_metric(intervals);
+    if (!intervals.empty()) {
+        result.average_fps = result.frame.mean > 0.0 ?
+            1000.0 / result.frame.mean : 0.0;
+        result.one_percent_low_fps = result.frame.p99 > 0.0 ?
+            1000.0 / result.frame.p99 : 0.0;
+        double variance = 0.0;
+        for (double value : intervals)
+            variance += (value - result.frame.mean) *
+                        (value - result.frame.mean);
+        result.frame_cv_percent = result.frame.mean > 0.0 ?
+            std::sqrt(variance / intervals.size()) * 100.0 /
+                result.frame.mean : 0.0;
+        const double threshold = (std::max)(result.frame.median * 1.5,
+                                             result.frame.median + 5.0);
+        result.stutters = static_cast<size_t>(std::count_if(
+            intervals.begin(), intervals.end(),
+            [&](double value) { return value > threshold; }));
+        result.state = PresentMonDataState::Valid;
+    } else {
+        result.state = PresentMonDataState::NoValidSamples;
+    }
+    return result;
+}
+
 inline std::string presentmon_compact_text(const PresentMonMetrics& metrics)
 {
     if (metrics.state == PresentMonDataState::NoFile) return "PresentMon data unavailable";
@@ -183,6 +221,10 @@ inline std::string presentmon_compact_text(const PresentMonMetrics& metrics)
     if (metrics.frame.samples)
         out << " | " << metrics.average_fps << " FPS  p99 " << metrics.frame.p99
             << " ms  stutter " << metrics.stutters;
+    if (metrics.dpc_events || metrics.isr_events || metrics.hard_faults)
+        out << " | DPC " << metrics.dpc_events << " ISR " << metrics.isr_events
+            << " HF " << metrics.hard_faults;
+    if (metrics.events_lost) out << " lost " << metrics.events_lost;
     out << " | " << metrics.valid_frames << " samples/" << metrics.coverage_seconds << " s";
     return out.str();
 }

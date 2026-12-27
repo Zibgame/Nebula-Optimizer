@@ -17,6 +17,11 @@ default value is invented for them.
 | 40–43 | Complete FilterKeys/StickyKeys/ToggleKeys structures and keyboard repeat values are scanned and restored. An intentionally enabled accessibility function is not treated as an optimization. |
 | 45–53 | DNS interface GUID and exact server list, NIC device identity, registry value type, and raw driver value are scanned. Unsupported driver properties remain unknown. |
 | 54–56 | CPU Sets and I/O priorities are read from the identified process immediately before modification. Restoration uses PID plus creation time and compare-and-swap. |
+| 60–66 | Fixed session guards for process priority, QoS, memory, I/O and CPU Sets use PID plus creation time and compare-and-swap. Protected, visible and audible processes are never enrolled. |
+| 67 | SysMain is paused before game launch; its exact SCM state is restored. Auto-attachment skips the service change. |
+| 68–70 | Desktop slideshow, animation and transparency state is recorded before application and restored only if the applied value is still present. |
+| 71–73 | AHCI, NVMe and disk-idle values live only in the temporary session power plan; Saved targets the identified base-plan GUID. |
+| 74 | The active Wi-Fi adapter instance and enumerated roaming value are journaled before the one permitted pre-launch reconnect. |
 | 58–59 | The service state is read immediately before pause/stop and restored only when it still matches Nebula's applied state. Startup type is never changed. |
 
 Settings explicitly placed in `Saved` are excluded from baseline restoration,

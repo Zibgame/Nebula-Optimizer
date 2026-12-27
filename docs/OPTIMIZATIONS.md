@@ -1,8 +1,40 @@
 # Nebula optimization policy
 
-Nebula applies reversible session tweaks immediately before a game starts and
-attempts to restore previous values when the session ends. It deliberately does
-not copy source code from other optimizers.
+Nebula exposes 75 stable tweak identifiers. It applies reversible session
+tweaks immediately before a game starts and restores exact prior values when
+the session ends. It deliberately does not copy source code from other
+optimizers and never changes mouse settings or Fortnite configuration files.
+
+## Competition policy
+
+- Every catalog entry declares an evidence tier, prerequisites, conflicts,
+  verification backend, restoration backend, reconnect requirement and
+  `Apply All` eligibility.
+- `Apply All` enables documented and compatible controls. Experimental entries
+  remain manual until five local A/B pairs pass on the current hardware and
+  driver fingerprint.
+- Fortnite receives explicit HighQoS and Above Normal priority. High and
+  Realtime are forbidden because they can starve audio, network and storage
+  workers while the CPU is saturated.
+- Session guards immediately lower recognized hidden background helpers. They
+  exclude protected, visible and actively audible processes, and discover new
+  helpers only every 60 seconds.
+- Hidden Nebula uses Below Normal priority and EcoQoS. It performs no TUI
+  rendering and never runs the diagnostic trace during a normal session.
+
+## New session controls (60-74)
+
+- Fixed CPU, I/O and memory-priority guards for eligible background helpers.
+- Efficient-core CPU Sets on genuine hybrid processors.
+- Hidden browser, maintenance-worker and Game Bar process QoS guards.
+- SysMain pause before Nebula launches the game, with exact service-state
+  restore. It is skipped when attaching to an already running game.
+- The timer tweak queries Windows and requests the smallest interval actually
+  supported by the machine instead of assuming a fixed 0.5 ms value.
+- Desktop slideshow, UI animation and transparency controls.
+- AHCI link-active, NVMe zero-transition-tolerance and disk-idle settings on
+  the temporary AC power plan.
+- Driver-enumerated low Wi-Fi roaming aggressiveness before launch only.
 
 ## Applied in the current engine
 
@@ -13,8 +45,8 @@ not copy source code from other optimizers.
   use and heat; firmware/Windows power-mode overlays can limit the effect.
 - Offer PCIe link power saving off as an opt-in AC-only setting with exact
   rollback. It is not assumed to improve every GPU or PC.
-- On AC power, enable CPU boost mode only when it was disabled; leave existing
-  enabled/aggressive modes alone. This can increase heat.
+- On AC power, request the documented aggressive CPU boost mode on the
+  temporary plan. This can increase heat and remains fully reversible.
 - Offer core parking minimum at 100% for both processor classes as an
   experimental, default-off option. Offer Wi-Fi maximum performance on AC and
   USB selective suspend off as a default-off diagnostic option; skip missing
@@ -122,15 +154,12 @@ throttling bits, verifies the requested masks, and journals the exact original
 state for compare-and-swap restoration.
 
 Nebula displays actual CPU and RAM usage. It does not invent a physical
-input-to-edit figure. An on-demand 10-second capture with a user-supplied
-official `PresentMon.exe` parses the complete CSV period and reports valid
-sample count, coverage, median/mean/p95/p99, frame pacing, FPS, 1% low,
-stutters, and available CPU/GPU/click columns. Missing, invalid, and unsupported
-schemas are distinct. `A/B test` runs three warmed baseline/optimized pairs,
-reports dispersion-aware improvement/regression, and records the raw summaries,
-session changes, errors, and basic hardware inventory. These software telemetry
-metrics do not prove full peripheral-to-display latency or that a particular
-Fortnite edit succeeded.
+input-to-edit figure. Its on-demand native ETW capture consumes DXGI presents
+and system DPC/ISR, context-switch, hard-fault and disk events without an
+external executable. `A/B test` runs five warmed baseline/optimized pairs,
+rejects traces with lost events or p95/p99/stutter regression, and records the
+raw summaries, session changes, errors and hardware fingerprint. ETW is stopped
+after every capture and is never active during an ordinary competition session.
 Full end-to-end click-to-display testing can
 also use a compatible NVIDIA Reflex Analyzer monitor and mouse. Epic's 2026
 Fortnite guide recommends Reflex On + Boost for NVIDIA users; Nebula does not
