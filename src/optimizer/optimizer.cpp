@@ -441,7 +441,7 @@ bool Optimizer::active_adapter(ActiveAdapter& out)
             _stricmp(id.c_str(), adapter_name.c_str()) == 0) {
             out.registry_path = path;
             read_registry_string(HKEY_LOCAL_MACHINE, path,
-                                 "PnPInstanceID", out.device_instance);
+                                 "DeviceInstanceID", out.device_instance);
             break;
         }
     }
@@ -3622,7 +3622,15 @@ bool Optimizer::optimize_network(bool may_restart)
         return true;
     }
     ActiveAdapter adapter{};
-    if (!active_adapter(adapter))
+    bool found = active_adapter(adapter);
+    // A session that just ended may still be reconnecting the adapter.
+    while (!found && _network_restarted_at &&
+           GetTickCount64() - _network_restarted_at < 15000)
+    {
+        Sleep(200);
+        found = active_adapter(adapter);
+    }
+    if (!found)
     {
         for (size_t index : NETWORK_TWEAKS)
         {
@@ -3752,6 +3760,7 @@ bool Optimizer::restore_network()
         return false;
     }
     _network_restart_needed = false;
+    _network_restarted_at = GetTickCount64();
     _network_device_instance.clear();
     return okay;
 }

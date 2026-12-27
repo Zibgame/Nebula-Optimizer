@@ -314,6 +314,7 @@ private:
     DesktopState _desktop_state{};
     std::string _network_device_instance;
     bool _network_restart_needed = false;
+    ULONGLONG _network_restarted_at = 0;
     bool _timer_resolution_active = false;
     ULONG _timer_resolution_requested_100ns = 0;
     ULONG _timer_resolution_actual_100ns = 0;

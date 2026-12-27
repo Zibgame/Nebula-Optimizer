@@ -214,7 +214,7 @@ bool saved_active_adapter(SavedAdapter& out) {
         std::string id;
         if (registry_text(path,"NetCfgInstanceId",id) &&
             _stricmp(id.c_str(),adapter_name.c_str())==0) {
-            out.path=path; registry_text(path,"PnPInstanceID",out.instance); break;
+            out.path=path; registry_text(path,"DeviceInstanceID",out.instance); break;
         }
     }
     RegCloseKey(root); return !out.path.empty();
@@ -389,6 +389,29 @@ std::string saved_effective_dns(DWORD interface_index) {
 }
 } // namespace
 
+namespace
+{
+// Antivirus or indexing can hold a new file for a moment. Retry for up to one
+// second before calling it a failure.
+template<class Action> bool retry_while_held(const Action& action)
+{
+    for (int attempt=0;;++attempt)
+    {
+        if (action())
+        {
+            return true;
+        }
+        const DWORD error=GetLastError();
+        if (attempt>=40 || (error!=ERROR_ACCESS_DENIED &&
+                            error!=ERROR_SHARING_VIOLATION && error!=ERROR_LOCK_VIOLATION))
+        {
+            return false;
+        }
+        Sleep(25);
+    }
+}
+}
+
 bool NebulaStorage::exists(const std::string& path)
 {
     return GetFileAttributesA(path.c_str())!=INVALID_FILE_ATTRIBUTES ||
@@ -399,14 +422,15 @@ bool NebulaStorage::remove(const std::string& path)
 {
     // The backup goes first: a crash in between leaves the newest file, never
     // an older one that would be mistaken for an unfinished session.
-    const std::string backup=path+".bak";
-    if (!DeleteFileA(backup.c_str()) && GetLastError()!=ERROR_FILE_NOT_FOUND &&
-        GetLastError()!=ERROR_PATH_NOT_FOUND)
+    const auto erase=[](const std::string& file)
     {
-        return false;
-    }
-    return DeleteFileA(path.c_str()) || GetLastError()==ERROR_FILE_NOT_FOUND ||
-           GetLastError()==ERROR_PATH_NOT_FOUND;
+        return retry_while_held([&file]
+        {
+            return DeleteFileA(file.c_str()) || GetLastError()==ERROR_FILE_NOT_FOUND ||
+                   GetLastError()==ERROR_PATH_NOT_FOUND;
+        });
+    };
+    return erase(path+".bak") && erase(path);
 }
 
 bool NebulaStorage::write_durable(const std::string& path,
@@ -421,9 +445,13 @@ bool NebulaStorage::write_durable(const std::string& path,
         return false;
     }
     const std::string temporary=path+".tmp";
-    HANDLE file=CreateFileA(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL,nullptr);
-    if (file==INVALID_HANDLE_VALUE)
+    HANDLE file=INVALID_HANDLE_VALUE;
+    if (!retry_while_held([&file,&temporary]
+        {
+            file=CreateFileA(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL,nullptr);
+            return file!=INVALID_HANDLE_VALUE;
+        }))
     {
         return false;
     }
@@ -439,7 +467,10 @@ bool NebulaStorage::write_durable(const std::string& path,
     constexpr DWORD flags=MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH;
     const std::string backup=path+".bak";
     const bool moved=keep_backup && MoveFileExA(path.c_str(),backup.c_str(),flags);
-    if (MoveFileExA(temporary.c_str(),path.c_str(),flags))
+    if (retry_while_held([&temporary,&path]
+        {
+            return MoveFileExA(temporary.c_str(),path.c_str(),flags)!=FALSE;
+        }))
     {
         return true;
     }
@@ -714,8 +745,16 @@ bool NetworkDriver::restart(const std::string& instance)
     {
         return false;
     }
-    Sleep(300);
-    return CM_Enable_DevNode(device,0)==CR_SUCCESS;
+    // Never leave the adapter off because of one refused call.
+    for (int attempt=0;attempt<10;++attempt)
+    {
+        Sleep(300);
+        if (CM_Enable_DevNode(device,0)==CR_SUCCESS)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::string merge_directx_token(const std::string& current,const std::string& token,
