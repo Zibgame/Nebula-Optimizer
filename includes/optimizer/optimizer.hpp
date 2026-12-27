@@ -6,6 +6,7 @@
 #include <mutex>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <windows.h>
 #include "saved_tweaks.hpp"
 #include "tweak_catalog.hpp"
@@ -32,10 +33,16 @@ public:
     // An empty path applies system/session optimizations without launching a game.
     bool optimize(const std::string& game_path, bool launch_if_missing = true);
     void restore();
-    // Rebuilds the active session after a live tweak change. Never restarts the
-    // network adapter, services or display while the game is running.
+    // Applies or undoes only the tweaks that changed since the session started.
+    // Never touches the network adapter, services, display or the game process
+    // launch: those changes wait for the next session.
     bool refresh_session(const std::string& game_path);
-    bool is_game_active(const std::string& game_path) const;
+    bool is_game_active(const std::string& game_path);
+    // Call before leaving: no session can start afterwards.
+    static void begin_shutdown();
+    // Finishes a restore that waits for the end of the game (network card,
+    // protected processes). Returns false while it is worth trying again.
+    bool settle_deferred();
     bool restoration_succeeded() const;
     bool recovery_blocked() const;
     bool retry_recovery();
@@ -60,11 +67,22 @@ public:
     bool save_tweak(size_t index, const std::string& game_path,
                     bool confirmed, bool (*confirm_display)() = nullptr);
     bool unsave_tweak(size_t index);
+    // Also puts back the value from before Save, unless it changed since.
+    bool unsave_and_restore(size_t index);
     bool reapply_saved_tweak(size_t index, const std::string& game_path,
                              bool confirmed, bool (*confirm_display)() = nullptr);
     const std::string& saved_error() const;
 
 private:
+    friend struct OptimizerTestAccess;
+    struct ActiveAdapter;
+    enum class ProcessGroup
+    {
+        All,
+        Game,
+        Background
+    };
+
     struct RegistryState {
         HKEY root;
         std::string path;
@@ -75,10 +93,10 @@ private:
         DWORD applied_type;
         std::vector<unsigned char> applied_data;
         bool compare_and_swap;
+        size_t tweak;
     };
 
     struct BackgroundState {
-        HANDLE process;
         DWORD pid;
         ULONGLONG created_at;
         DWORD priority_class;
@@ -92,13 +110,13 @@ private:
         bool throttling_touched;
         bool memory_touched;
         bool boost_touched;
-        bool compare_and_swap;
         DWORD applied_priority_class;
         DWORD applied_throttling_state;
         DWORD applied_throttling_control;
         DWORD applied_memory_priority;
         bool applied_boost_disabled;
         bool adaptive = false;
+        bool game = false;
     };
 
     struct PowerSettingState {
@@ -156,6 +174,7 @@ private:
         bool cpu_sets_touched = false;
         bool io_touched = false;
         bool adaptive = false;
+        bool game = false;
     };
 
     struct ServiceState {
@@ -163,16 +182,6 @@ private:
         DWORD original_state = SERVICE_STOPPED;
         DWORD applied_state = SERVICE_STOPPED;
         bool touched = false;
-    };
-
-    struct AdaptiveSample {
-        ULONGLONG created_at = 0;
-        ULONGLONG cpu_time = 0;
-        ULONGLONG io_bytes = 0;
-        ULONGLONG sampled_at = 0;
-        unsigned cpu_strikes = 0;
-        unsigned io_strikes = 0;
-        unsigned calm_strikes = 0;
     };
 
     struct DnsState {
@@ -193,49 +202,83 @@ private:
 
     bool snapshot_registry(HKEY root, const char* path, const char* name,
                            DWORD applied_type, const void* applied_data,
-                           DWORD applied_size, bool& already_configured);
+                           DWORD applied_size, size_t tweak,
+                           bool& already_configured);
+    bool set_registry(HKEY root, const char* path, const char* name, DWORD type,
+                      const void* data, DWORD size, size_t tweak,
+                      const char* label);
+    bool set_dword(HKEY root, const char* path, const char* name, DWORD value,
+                   size_t tweak, const char* label);
+    bool set_string(HKEY root, const char* path, const char* name,
+                    const std::string& value, size_t tweak, const char* label);
+    bool set_directx_token(const std::string& name, const char* token,
+                           const char* value, size_t tweak, const char* label);
+    bool restore_registry_entry(const RegistryState& entry);
+    bool restore_registry(size_t tweak);
+    void apply_registry_tweak(size_t tweak);
+    void apply_gpu_preference();
+
     bool save_journal() const;
     void recover_journal();
-    bool set_dword(HKEY root, const char* path, const char* name,
-                   DWORD value, const char* label);
-    bool set_string(HKEY root, const char* path, const char* name,
-                    const std::string& value, const char* label);
-    bool restore_registry();
+    bool restore_session_state();
+    void settle_journal(bool okay, const char* done);
+    size_t unrestored_count() const;
+    bool has_unrestored_state() const;
+    void clear_session_state();
+    void remember_session();
+    DWORD tweak_value(size_t index) const;
+
     bool launch_game(const std::string& game_path, bool launch_if_missing);
     bool find_target_process();
-    bool track_process_for_restore(HANDLE process, DWORD pid);
-    void throttle_background_processes();
-    bool restore_background_processes();
+    bool is_game_running_now() const;
+    void tune_game_process(DWORD pid);
+    void scan_background_processes();
+    void prune_background(const std::unordered_set<DWORD>* busy);
+    static bool read_process(HANDLE process, DWORD pid, BackgroundState& entry);
+    static void apply_process(HANDLE process, BackgroundState& entry);
+    static void apply_process(HANDLE process, AdvancedProcessState& entry);
+    static bool restore_process(BackgroundState& entry);
+    static bool restore_process(AdvancedProcessState& entry);
+    void restore_processes(ProcessGroup group);
+
     bool set_ac_power_setting(unsigned int kind, DWORD value, size_t tweak,
                               const char* label);
-    bool restore_ac_power_settings();
+    void apply_power_tweak(size_t tweak);
+    bool refresh_power(const std::array<bool, TWEAK_COUNT>& changed);
+    bool restore_power_setting(const PowerSettingState& entry);
+    bool restore_ac_power_settings(size_t tweak);
     bool begin_session_power_plan();
     bool restore_session_power_plan();
-    void optimize_display_refresh(DWORD game_pid = 0);
+    void apply_sleep_request();
+
+    void optimize_display_refresh();
     bool restore_display();
     void optimize_desktop_effects();
     bool restore_desktop_effects();
+    void apply_input_tweaks();
     void optimize_accessibility_hotkeys();
     bool restore_accessibility_hotkeys();
     void optimize_input_tuning();
+    void optimize_filterkeys_delay();
     bool restore_input_tuning();
-    void optimize_advanced_session();
-    void tune_advanced_game_process(HANDLE process, DWORD pid);
-    void tune_background_io();
-    void run_adaptive_guards();
-    void restore_adaptive_process(DWORD pid, ULONGLONG created_at);
-    bool restore_advanced_processes();
-    bool restore_services();
-    bool restore_service(const char* name);
+
     bool pause_service(const char* name, size_t tweak);
+    bool restore_service(const ServiceState& entry);
+    bool restore_services();
+    bool launch_tweak_active(size_t index) const;
     void request_timer_resolution();
     void release_timer_resolution();
     bool start_recovery_watchdog();
-    void optimize_network(bool may_restart);
+
+    static bool active_adapter(ActiveAdapter& out);
+    bool optimize_network(bool may_restart);
+    void optimize_dns(const ActiveAdapter& adapter);
+    bool restore_dns();
     bool restore_network();
-    void tune_game_process(HANDLE process, bool tracked);
+
     void set_status(size_t index, TweakStatus status);
-    void record(bool success, const char* label);
+    void reset_status(size_t index);
+    void record(bool success, size_t tweak, const char* label);
     bool save_preferences() const;
     void load_preferences();
     void load_validation();
@@ -243,31 +286,30 @@ private:
     bool locally_validated(size_t index) const;
     std::string hardware_fingerprint() const;
     bool enabled(size_t index) const;
+    bool any_enabled(const std::vector<size_t>& group) const;
 
     bool _is_optimized;
     bool _power_request_active;
     HANDLE _game_process;
     DWORD _game_pid;
-    std::string _game_directory;
     std::string _target_game_path;
     std::string _baseline_game_path;
     bool _waiting_for_game;
     ULONGLONG _launch_started;
+    ULONGLONG _launch_activity = 0;
+    ULONGLONG _launch_sampled = 0;
+    ULONGLONG _launch_io_bytes = 0;
     ULONGLONG _last_helper_scan;
-    ULONGLONG _last_adaptive_scan;
     char _saved_power_plan_guid[64];
     std::string _session_power_plan_guid;
     std::vector<RegistryState> _registry_state;
     std::vector<BackgroundState> _background_state;
     std::vector<PowerSettingState> _power_settings;
     DisplayState _display_state{};
-    bool _display_refresh_checked = false;
     AccessibilityState _accessibility_state{};
     InputTuningState _input_tuning_state{};
     std::vector<AdvancedProcessState> _advanced_processes;
     std::vector<ServiceState> _service_states;
-    std::unordered_map<DWORD, AdaptiveSample> _adaptive_samples;
-    unsigned _sysmain_calm_scans = 0;
     DnsState _dns_state{};
     DesktopState _desktop_state{};
     std::string _network_device_instance;
@@ -293,6 +335,8 @@ private:
     std::unique_ptr<SavedTweaks> _saved_tweaks;
     std::array<bool, TWEAK_COUNT> _tweaks_enabled;
     std::array<TweakStatus, TWEAK_COUNT> _tweak_status;
+    std::array<bool, TWEAK_COUNT> _session_enabled{};
+    std::array<DWORD, TWEAK_COUNT> _session_values{};
     bool _recovery_failed;
     bool _restoration_succeeded;
     mutable std::recursive_mutex _state_mutex;

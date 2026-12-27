@@ -1,10 +1,13 @@
 #include "tui.hpp"
+#include "optimizer.hpp"
 
 #include <windows.h>
 #include <tlhelp32.h>
 #include <string>
 #include <vector>
+#include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <algorithm>
 #include <cwctype>
 #include <cstring>
@@ -98,32 +101,111 @@ bool process_is_watchdog(HANDLE process)
 
 BOOL WINAPI console_control(DWORD event)
 {
-    if ((event == CTRL_CLOSE_EVENT || event == CTRL_C_EVENT ||
-         event == CTRL_BREAK_EVENT || event == CTRL_LOGOFF_EVENT ||
-         event == CTRL_SHUTDOWN_EVENT) && active_tui)
-        active_tui->emergency_restore();
+    if (event == CTRL_CLOSE_EVENT || event == CTRL_C_EVENT ||
+        event == CTRL_BREAK_EVENT || event == CTRL_LOGOFF_EVENT ||
+        event == CTRL_SHUTDOWN_EVENT)
+    {
+        Optimizer::begin_shutdown();
+        if (active_tui)
+        {
+            active_tui->emergency_restore();
+        }
+    }
     return FALSE;
+}
+
+constexpr const char* RECOVERY_MUTEX = "Local\\NebulaOptimizer.Recovery";
+constexpr const char* SESSION_MUTEX = "Local\\NebulaOptimizer.Session";
+
+// Only one process at a time may put settings back.
+class RecoveryLock
+{
+public:
+    explicit RecoveryLock(DWORD timeout)
+        : _mutex(CreateMutexA(nullptr, FALSE, RECOVERY_MUTEX))
+    {
+        const DWORD result = _mutex ? WaitForSingleObject(_mutex, timeout) : WAIT_FAILED;
+        _owned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+    }
+
+    ~RecoveryLock()
+    {
+        if (_owned)
+        {
+            ReleaseMutex(_mutex);
+        }
+        if (_mutex)
+        {
+            CloseHandle(_mutex);
+        }
+    }
+
+    RecoveryLock(const RecoveryLock&) = delete;
+    RecoveryLock& operator=(const RecoveryLock&) = delete;
+
+    bool owned() const
+    {
+        return _owned;
+    }
+
+private:
+    HANDLE _mutex;
+    bool _owned = false;
+};
+
+// A newer window owns the journal as soon as it exists.
+bool session_open()
+{
+    HANDLE session = OpenMutexA(SYNCHRONIZE, FALSE, SESSION_MUTEX);
+    if (session)
+    {
+        CloseHandle(session);
+    }
+    return session != nullptr;
+}
+
+int run_watchdog(HANDLE parent, HANDLE ready)
+{
+    const bool armed = GetProcessId(parent) != 0 && SetEvent(ready);
+    CloseHandle(ready);
+    if (!armed || WaitForSingleObject(parent, INFINITE) != WAIT_OBJECT_0)
+    {
+        return 2;
+    }
+    CloseHandle(parent);
+
+    std::unique_ptr<Optimizer> agent;
+    for (;;)
+    {
+        {
+            const RecoveryLock lock(INFINITE);
+            if (!lock.owned() || session_open())
+            {
+                return 0;
+            }
+            if (!agent)
+            {
+                agent = std::make_unique<Optimizer>();
+            }
+            if (agent->settle_deferred())
+            {
+                return 0;
+            }
+        }
+        // The network card can only restart once the game is closed.
+        Sleep(10000);
+    }
 }
 }
 
 int main(int argc, char** argv)
 {
     if (argc == 4 && std::string(argv[1]) == "--watchdog") {
-        const DWORD parent_pid = static_cast<DWORD>(std::strtoul(argv[2], nullptr, 10));
-        const ULONGLONG expected_created = std::strtoull(argv[3], nullptr, 10);
-        HANDLE recovery = CreateMutexA(nullptr, TRUE, "Local\\NebulaOptimizer.Recovery");
-        HANDLE parent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                                    FALSE, parent_pid);
-        FILETIME created{}, exited{}, kernel{}, user{};
-        const bool same_process = parent && GetProcessTimes(parent, &created, &exited,
-            &kernel, &user) &&
-            ((static_cast<ULONGLONG>(created.dwHighDateTime) << 32) |
-             created.dwLowDateTime) == expected_created;
-        if (same_process) WaitForSingleObject(parent, INFINITE);
-        if (parent) CloseHandle(parent);
-        if (same_process) { Optimizer recovery_agent; }
-        if (recovery) { ReleaseMutex(recovery); CloseHandle(recovery); }
-        return same_process ? 0 : 2;
+        return run_watchdog(
+            reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(
+                std::strtoull(argv[2], nullptr, 10))),
+            reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(
+                std::strtoull(argv[3], nullptr, 10))));
     }
     HANDLE launch_gate = CreateMutexA(nullptr, FALSE,
                                       "Local\\NebulaOptimizer.LaunchGate");
@@ -141,13 +223,17 @@ int main(int argc, char** argv)
         CloseHandle(launch_gate);
         return 1;
     }
-    HANDLE recovery = OpenMutexA(SYNCHRONIZE, FALSE,
-                                 "Local\\NebulaOptimizer.Recovery");
-    if (recovery) {
-        WaitForSingleObject(recovery, 15000);
-        CloseHandle(recovery);
+    auto recovery = std::make_unique<RecoveryLock>(60000);
+    if (!recovery->owned())
+    {
+        MessageBoxA(nullptr,
+                    "Nebula is still restoring the previous session. Try again in a minute.",
+                    "Nebula", MB_OK | MB_ICONINFORMATION);
+        ReleaseMutex(launch_gate);
+        CloseHandle(launch_gate);
+        return 1;
     }
-    HANDLE instance = CreateMutexA(nullptr, TRUE, "Local\\NebulaOptimizer.Session");
+    HANDLE instance = CreateMutexA(nullptr, TRUE, SESSION_MUTEX);
     if (!instance || GetLastError() == ERROR_ALREADY_EXISTS) {
         MessageBoxA(nullptr, "Another Nebula session is still running.",
                     "Nebula", MB_OK | MB_ICONWARNING);
@@ -160,6 +246,7 @@ int main(int argc, char** argv)
     ReleaseMutex(launch_gate);
     CloseHandle(launch_gate);
     Tui tui;
+    recovery.reset();
     active_tui = &tui;
     SetConsoleCtrlHandler(console_control, TRUE);
     tui.run();

@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#include <atomic>
+#include <cstdint>
 #include <unordered_set>
 #include <tlhelp32.h>
 #include <shellapi.h>
@@ -21,8 +23,6 @@
 #include <iphlpapi.h>
 #include <psapi.h>
 #include <ws2tcpip.h>
-#include <cfgmgr32.h>
-#include <taskschd.h>
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
 #include <chrono>
@@ -32,56 +32,28 @@
 
 namespace {
 
-struct GameWindowSearch { DWORD pid; HWND window; LONG area; };
-BOOL CALLBACK find_game_window(HWND window, LPARAM value)
-{
-    auto& search = *reinterpret_cast<GameWindowSearch*>(value);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(window, &pid);
-    if (pid != search.pid || !IsWindowVisible(window) || GetWindow(window, GW_OWNER))
-        return TRUE;
-    RECT bounds{};
-    if (!GetWindowRect(window, &bounds)) return TRUE;
-    const LONG area = (bounds.right - bounds.left) * (bounds.bottom - bounds.top);
-    if (area > search.area) { search.area = area; search.window = window; }
-    return TRUE;
-}
+// Set when the console closes: the session must not start again behind the exit.
+std::atomic<bool> shutting_down{false};
+
+// Tweaks that are applied and undone together.
+const std::vector<size_t> GAME_TWEAKS = {13, 14, 26, 27, 54, 55};
+const std::vector<size_t> BACKGROUND_TWEAKS = {11, 19, 20, 21, 22, 29, 30, 31,
+    32, 33, 34, 35, 36, 56, 60, 61, 62, 63, 64, 65, 66};
+const std::vector<size_t> POWER_TWEAKS = {0, 23, 24, 25, 44, 37, 38, 39, 71, 72, 73};
+const std::vector<size_t> REGISTRY_TWEAKS = {2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16,
+    17, 18, 70, 76, 77};
+const std::vector<size_t> INPUT_TWEAKS = {40, 41, 42, 43, 75};
+const std::vector<size_t> DESKTOP_TWEAKS = {68, 69};
+const std::vector<size_t> DRIVER_TWEAKS = {46, 47, 48, 49, 50, 51, 52, 53, 74};
+const std::vector<size_t> NETWORK_TWEAKS = {45, 46, 47, 48, 49, 50, 51, 52, 53, 74};
+const std::vector<size_t> LAUNCH_TWEAKS = {28, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+    74, 58, 59, 67};
+constexpr size_t POWER_KIND_TWEAK[] = {23, 24, 25, 37, 37, 38, 39, 44, 71, 72, 72, 73};
 
 constexpr const char* MMCSS_PROFILE =
     "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile";
 constexpr const char* MMCSS_GAMES =
     "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games";
-size_t tweak_index_for_label(const char* label)
-{
-    struct Match { const char* label; size_t index; };
-    static const Match matches[] = {
-        {"High-performance power plan", 0}, {"Sleep paused during session", 1},
-        {"Game DVR off", 2}, {"Background capture off", 3},
-        {"Game Bar popup off", 4}, {"Game Mode allowed", 5},
-        {"Game Mode on", 5}, {"MMCSS network throttling off", 6},
-        {"MMCSS system reserve", 7}, {"MMCSS game priority", 8},
-        {"MMCSS game scheduling", 9}, {"Foreground CPU scheduling", 10},
-        {"High-performance GPU preference", 12},
-        {"Game power throttling off", 13}, {"Game CPU priority: high", 14},
-        {"Game CPU priority: above normal", 14},
-        {"Controller Game Bar shortcut off", 15},
-        {"Recording shortcut off", 16}, {"Replay shortcut off", 17},
-        {"Game Bar shortcut off", 18},
-        {"AC CPU performance preference", 23},
-        {"AC PCIe link power saving off", 24},
-        {"AC CPU boost mode", 25}, {"AC CPU boost: Aggressive", 25},
-        {"Game dynamic priority boost", 26},
-        {"Game memory priority normal", 27}
-    };
-    for (const Match& match : matches)
-        if (std::strcmp(match.label, label) == 0)
-            return match.index;
-    for (size_t index = 0; index < TWEAK_CATALOG.size(); ++index)
-        if (std::strcmp(TWEAK_CATALOG[index].label, label) == 0)
-            return index;
-    return TWEAK_COUNT;
-}
-
 constexpr GUID CPU_EPP = {0x36687f9e, 0xe3a5, 0x4dbf,
                           {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63}};
 constexpr GUID CPU_SUBGROUP = {0x54533251, 0x82be, 0x4824,
@@ -116,8 +88,6 @@ constexpr GUID NVME_SECONDARY_LATENCY = {0xdbc9e238, 0x6de9, 0x49e3,
                                          {0x92, 0xcd, 0x8c, 0x2b, 0x49, 0x46, 0xb4, 0x72}};
 constexpr GUID DISK_IDLE_TIMEOUT = {0x6738e2c4, 0xe8a5, 0x4a42,
                                     {0xb1, 0x6a, 0xe0, 0x40, 0xe7, 0x69, 0x75, 0x6e}};
-constexpr GUID HIGH_PERFORMANCE_SCHEME = {0x8c5e7fda, 0xe8bf, 0x4a96,
-    {0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c}};
 
 const GUID* power_subgroup(unsigned int kind)
 {
@@ -172,6 +142,28 @@ bool write_registry(HKEY root, const char* path, const char* name,
     return result == ERROR_SUCCESS;
 }
 
+bool read_registry_value(HKEY root, const char* path, const char* name,
+                         DWORD& type, std::vector<unsigned char>& data)
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExA(root, path, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    DWORD size = 0;
+    bool found = RegQueryValueExA(key, name, nullptr, &type, nullptr, &size) ==
+                 ERROR_SUCCESS;
+    if (found)
+    {
+        data.resize(size);
+        found = RegQueryValueExA(key, name, nullptr, &type, data.data(), &size) ==
+                ERROR_SUCCESS;
+        data.resize(found ? size : 0);
+    }
+    RegCloseKey(key);
+    return found;
+}
+
 void save_power_plan(char* output, size_t output_size)
 {
     output[0] = '\0';
@@ -184,69 +176,10 @@ void save_power_plan(char* output, size_t output_size)
         std::memcpy(output, value.c_str(), value.size() + 1);
 }
 
-bool set_power_plan(const char* scheme)
-{
-    GUID parsed{};
-    if (_stricmp(scheme, "SCHEME_MIN") == 0)
-        parsed = HIGH_PERFORMANCE_SCHEME;
-    else if (!parse_guid(scheme, parsed))
-        return false;
-    return PowerSetActiveScheme(nullptr, &parsed) == ERROR_SUCCESS;
-}
-
 std::string executable_directory(const std::string& path)
 {
     const size_t separator = path.find_last_of("\\/");
     return separator == std::string::npos ? std::string() : path.substr(0, separator);
-}
-
-std::string target_game_path(const std::string& configured_path)
-{
-    const std::string name = configured_path.substr(configured_path.find_last_of("\\/") + 1);
-    if (_stricmp(name.c_str(), "FortniteClient-Win64-Shipping_EAC_EOS.exe") == 0 ||
-        _stricmp(name.c_str(), "FortniteLauncher.exe") == 0)
-        return executable_directory(configured_path) + "\\FortniteClient-Win64-Shipping.exe";
-    return configured_path;
-}
-
-DWORD running_game_pid(const std::string& exact_path)
-{
-    const std::string name = exact_path.substr(exact_path.find_last_of("\\/") + 1);
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE)
-        return 0;
-    PROCESSENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    DWORD pid = 0;
-    if (Process32First(snapshot, &entry)) {
-        do {
-            if (_stricmp(entry.szExeFile, name.c_str()) != 0)
-                continue;
-            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
-                                         FALSE, entry.th32ProcessID);
-            if (!process)
-                continue;
-            char image[MAX_PATH * 4]{};
-            DWORD size = sizeof(image);
-            const bool match = QueryFullProcessImageNameA(process, 0, image, &size) &&
-                               _stricmp(image, exact_path.c_str()) == 0;
-            CloseHandle(process);
-            if (match) {
-                pid = entry.th32ProcessID;
-                break;
-            }
-        } while (Process32Next(snapshot, &entry));
-    }
-    CloseHandle(snapshot);
-    return pid;
-}
-
-DWORD game_priority_class()
-{
-    // High can starve audio, networking and storage workers while the game is
-    // CPU saturated. Above Normal keeps the foreground preference without
-    // entering the time-critical priority range.
-    return ABOVE_NORMAL_PRIORITY_CLASS;
 }
 
 bool is_admin()
@@ -269,13 +202,19 @@ ULONGLONG filetime_ticks(const FILETIME& time)
            time.dwLowDateTime;
 }
 
-struct ActiveAdapterInfo {
+}
+
+struct Optimizer::ActiveAdapter
+{
     GUID id{};
     DWORD index = 0;
     ULONG type = 0;
     std::string registry_path;
     std::string device_instance;
 };
+
+namespace
+{
 
 struct DnsInterfaceSettingsV1 {
     ULONG Version;
@@ -342,18 +281,21 @@ bool dns_api(GetInterfaceDnsSettingsFn& get, SetInterfaceDnsSettingsFn& set,
     return get && set && release;
 }
 
-std::wstring current_dns_servers(const GUID& id)
+// False means "could not be read", which is not the same as "automatic".
+bool current_dns_servers(const GUID& id, std::wstring& servers)
 {
     GetInterfaceDnsSettingsFn get = nullptr;
     SetInterfaceDnsSettingsFn set = nullptr;
     FreeInterfaceDnsSettingsFn release = nullptr;
-    if (!dns_api(get, set, release)) return {};
     DnsInterfaceSettingsV1 settings{};
     settings.Version = DNS_INTERFACE_SETTINGS_VERSION_1;
-    if (get(id, &settings) != NO_ERROR) return {};
-    const std::wstring result = settings.NameServer ? settings.NameServer : L"";
+    if (!dns_api(get, set, release) || get(id, &settings) != NO_ERROR)
+    {
+        return false;
+    }
+    servers = settings.NameServer ? settings.NameServer : L"";
     release(&settings);
-    return result;
+    return true;
 }
 
 bool set_dns_servers(const GUID& id, const std::wstring& servers)
@@ -454,7 +396,9 @@ bool read_registry_string(HKEY root, const std::string& path,
     return true;
 }
 
-bool active_adapter(ActiveAdapterInfo& out)
+} // namespace
+
+bool Optimizer::active_adapter(ActiveAdapter& out)
 {
     IPAddr destination = inet_addr("1.1.1.1");
     if (GetBestInterface(destination, &out.index) != NO_ERROR)
@@ -505,6 +449,8 @@ bool active_adapter(ActiveAdapterInfo& out)
     return !out.registry_path.empty();
 }
 
+namespace
+{
 std::string effective_dns_server(DWORD interface_index)
 {
     ULONG bytes = 0;
@@ -529,68 +475,280 @@ std::string effective_dns_server(DWORD interface_index)
     return {};
 }
 
-std::string lower_ascii(std::string text)
+} // namespace
+
+namespace {
+using NtQueryInformationProcessFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using NtSetInformationProcessFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+using NtSetTimerResolutionFn = LONG (NTAPI*)(ULONG, BOOLEAN, PULONG);
+using NtQueryTimerResolutionFn = LONG (NTAPI*)(PULONG, PULONG, PULONG);
+constexpr ULONG PROCESS_IO_PRIORITY_CLASS = 33;
+
+NtQueryInformationProcessFn nt_query_process()
 {
-    std::transform(text.begin(), text.end(), text.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return text;
+    static NtQueryInformationProcessFn fn = [] {
+        FARPROC address = GetProcAddress(GetModuleHandleA("ntdll.dll"),
+                                         "NtQueryInformationProcess");
+        NtQueryInformationProcessFn value = nullptr;
+        static_assert(sizeof(value) == sizeof(address));
+        std::memcpy(&value, &address, sizeof(value));
+        return value;
+    }();
+    return fn;
 }
 
-bool driver_enum_value(const ActiveAdapterInfo& adapter, const char* keyword,
-                       const std::vector<std::string>& wanted,
-                       DWORD& type, std::string& string_value, DWORD& dword_value)
+NtSetInformationProcessFn nt_set_process()
 {
-    const std::string enum_path = adapter.registry_path +
-        "\\Ndi\\Params\\" + keyword + "\\enum";
-    HKEY values = nullptr;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, enum_path.c_str(), 0,
-                      KEY_QUERY_VALUE, &values) != ERROR_SUCCESS)
+    static NtSetInformationProcessFn fn = [] {
+        FARPROC address = GetProcAddress(GetModuleHandleA("ntdll.dll"),
+                                         "NtSetInformationProcess");
+        NtSetInformationProcessFn value = nullptr;
+        static_assert(sizeof(value) == sizeof(address));
+        std::memcpy(&value, &address, sizeof(value));
+        return value;
+    }();
+    return fn;
+}
+
+bool query_io_priority(HANDLE process, ULONG& value)
+{
+    auto query = nt_query_process();
+    return query && query(process, PROCESS_IO_PRIORITY_CLASS, &value,
+                          sizeof(value), nullptr) >= 0;
+}
+
+bool set_io_priority(HANDLE process, ULONG value)
+{
+    auto set = nt_set_process();
+    return set && set(process, PROCESS_IO_PRIORITY_CLASS, &value,
+                      sizeof(value)) >= 0;
+}
+
+bool process_identity(HANDLE process, ULONGLONG& created_at)
+{
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user))
         return false;
-    bool found = false;
-    for (DWORD index = 0; !found; ++index) {
-        char name[128]{}; DWORD name_size = sizeof(name);
-        BYTE data[512]{}; DWORD data_size = sizeof(data), data_type = 0;
-        if (RegEnumValueA(values, index, name, &name_size, nullptr, &data_type,
-                          data, &data_size) != ERROR_SUCCESS)
-            break;
-        if (data_type != REG_SZ) continue;
-        const std::string display = lower_ascii(reinterpret_cast<char*>(data));
-        for (const std::string& token : wanted) {
-            if (display.find(lower_ascii(token)) != std::string::npos) {
-                string_value.assign(name, name_size);
-                dword_value = std::strtoul(string_value.c_str(), nullptr, 0);
-                found = true; break;
-            }
+    created_at = filetime_ticks(created);
+    return true;
+}
+
+bool same_live_process(HANDLE process, ULONGLONG created_at)
+{
+    ULONGLONG identity = 0;
+    DWORD exit_code = 0;
+    return process_identity(process, identity) && identity == created_at &&
+           GetExitCodeProcess(process, &exit_code) && exit_code == STILL_ACTIVE;
+}
+
+bool query_cpu_sets(HANDLE process, std::vector<ULONG>& sets)
+{
+    ULONG count = 0;
+    if (GetProcessDefaultCpuSets(process, nullptr, 0, &count))
+    {
+        sets.clear();
+        return true;
+    }
+    sets.resize(count);
+    return count && GetProcessDefaultCpuSets(process, sets.data(), count, &count);
+}
+
+std::string process_image(DWORD pid)
+{
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process)
+    {
+        return {};
+    }
+    char image[MAX_PATH * 4]{};
+    DWORD size = sizeof(image);
+    const bool okay = QueryFullProcessImageNameA(process, 0, image, &size) != FALSE;
+    CloseHandle(process);
+    return okay ? image : std::string();
+}
+
+std::unordered_set<DWORD> visible_processes()
+{
+    std::unordered_set<DWORD> result;
+    EnumWindows([](HWND window, LPARAM value) -> BOOL
+    {
+        if (IsWindowVisible(window) && !GetWindow(window, GW_OWNER))
+        {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(window, &owner);
+            reinterpret_cast<std::unordered_set<DWORD>*>(value)->insert(owner);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
+// Bytes read and written by the Epic launcher: grows while a game updates.
+ULONGLONG epic_io_bytes()
+{
+    ULONGLONG total = 0;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+    {
+        return 0;
+    }
+    PROCESSENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32First(snapshot, &entry); more;
+         more = Process32Next(snapshot, &entry))
+    {
+        if (_stricmp(entry.szExeFile, "EpicGamesLauncher.exe") != 0)
+        {
+            continue;
+        }
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                     entry.th32ProcessID);
+        IO_COUNTERS counters{};
+        if (process && GetProcessIoCounters(process, &counters))
+        {
+            total += counters.ReadTransferCount + counters.WriteTransferCount;
+        }
+        if (process)
+        {
+            CloseHandle(process);
         }
     }
-    RegCloseKey(values);
-    if (!found) return false;
-    HKEY adapter_key = nullptr;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, adapter.registry_path.c_str(), 0,
-                      KEY_QUERY_VALUE, &adapter_key) != ERROR_SUCCESS)
-        return false;
-    DWORD size = 0;
-    const LONG result = RegQueryValueExA(adapter_key, keyword, nullptr,
-                                         &type, nullptr, &size);
-    RegCloseKey(adapter_key);
-    return result == ERROR_SUCCESS && (type == REG_SZ || type == REG_DWORD);
+    CloseHandle(snapshot);
+    return total;
 }
 
-bool restart_adapter_device(const std::string& instance)
+// False when Windows could not tell who is playing sound.
+bool add_audible_processes(std::unordered_set<DWORD>& result)
 {
-    if (instance.empty()) return false;
-    std::vector<char> text(instance.begin(), instance.end());
-    text.push_back('\0');
-    DEVINST device = 0;
-    if (CM_Locate_DevNodeA(&device, text.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
-        return false;
-    if (CM_Disable_DevNode(device, 0) != CR_SUCCESS)
-        return false;
-    Sleep(300);
-    return CM_Enable_DevNode(device, 0) == CR_SUCCESS;
+    bool known = false;
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* devices = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+        CLSCTX_INPROC_SERVER, __uuidof(IMMDeviceEnumerator),
+        reinterpret_cast<void**>(&devices))) || !devices) {
+        if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
+        return known;
+    }
+
+    IMMDeviceCollection* endpoints = nullptr;
+    if (SUCCEEDED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
+                                               &endpoints)) && endpoints) {
+        known = true;
+        UINT endpoint_count = 0;
+        endpoints->GetCount(&endpoint_count);
+        for (UINT endpoint_index = 0; endpoint_index < endpoint_count;
+             ++endpoint_index) {
+            IMMDevice* endpoint = nullptr;
+            if (FAILED(endpoints->Item(endpoint_index, &endpoint)) || !endpoint)
+                continue;
+            IAudioSessionManager2* manager = nullptr;
+            if (SUCCEEDED(endpoint->Activate(__uuidof(IAudioSessionManager2),
+                CLSCTX_INPROC_SERVER, nullptr,
+                reinterpret_cast<void**>(&manager))) && manager) {
+                IAudioSessionEnumerator* sessions = nullptr;
+                if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) && sessions) {
+                    int session_count = 0;
+                    sessions->GetCount(&session_count);
+                    for (int session_index = 0; session_index < session_count;
+                         ++session_index) {
+                        IAudioSessionControl* control = nullptr;
+                        if (FAILED(sessions->GetSession(session_index, &control)) ||
+                            !control) continue;
+                        AudioSessionState state = AudioSessionStateInactive;
+                        IAudioSessionControl2* control2 = nullptr;
+                        if (SUCCEEDED(control->GetState(&state)) &&
+                            state == AudioSessionStateActive &&
+                            SUCCEEDED(control->QueryInterface(
+                                __uuidof(IAudioSessionControl2),
+                                reinterpret_cast<void**>(&control2))) && control2) {
+                            DWORD pid = 0;
+                            if (SUCCEEDED(control2->GetProcessId(&pid)) && pid)
+                                result.insert(pid);
+                        }
+                        if (control2) control2->Release();
+                        control->Release();
+                    }
+                    sessions->Release();
+                }
+                manager->Release();
+            }
+            endpoint->Release();
+        }
+        endpoints->Release();
+    }
+    devices->Release();
+    if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
+    return known;
 }
 
-} // namespace
+bool name_in(const char* name, const std::vector<const char*>& names)
+{
+    for (const char* candidate : names)
+        if (_stricmp(name, candidate) == 0) return true;
+    return false;
+}
+
+std::vector<ULONG> cpu_sets_by_efficiency(HANDLE process, bool performance)
+{
+    ULONG bytes = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &bytes, process, 0);
+    if (!bytes) return {};
+    std::vector<unsigned char> data(bytes);
+    if (!GetSystemCpuSetInformation(
+        reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(data.data()), bytes,
+        &bytes, process, 0)) return {};
+    BYTE minimum = 255, maximum = 0;
+    for (ULONG offset = 0; offset < bytes;) {
+        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(
+            data.data() + offset);
+        if (!info->Size) break;
+        if (info->Type == CpuSetInformation) {
+            minimum = (std::min)(minimum, info->CpuSet.EfficiencyClass);
+            maximum = (std::max)(maximum, info->CpuSet.EfficiencyClass);
+        }
+        offset += info->Size;
+    }
+    if (minimum == maximum) return {};
+    const BYTE selected = performance ? maximum : minimum;
+    std::vector<ULONG> result;
+    for (ULONG offset = 0; offset < bytes;) {
+        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(
+            data.data() + offset);
+        if (!info->Size) break;
+        if (info->Type == CpuSetInformation &&
+            info->CpuSet.EfficiencyClass == selected &&
+            !info->CpuSet.Parked &&
+            (!info->CpuSet.Allocated || info->CpuSet.AllocatedToTargetProcess))
+            result.push_back(info->CpuSet.Id);
+        offset += info->Size;
+    }
+    return result;
+}
+
+bool query_service(SC_HANDLE service, SERVICE_STATUS_PROCESS& status)
+{
+    DWORD needed = 0;
+    return QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+        reinterpret_cast<BYTE*>(&status), sizeof(status), &needed) != FALSE;
+}
+
+bool wait_service_state(SC_HANDLE service, DWORD desired, DWORD timeout_ms)
+{
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    do {
+        SERVICE_STATUS_PROCESS status{};
+        DWORD needed = 0;
+        if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+                                  reinterpret_cast<BYTE*>(&status), sizeof(status),
+                                  &needed))
+            return false;
+        if (status.dwCurrentState == desired)
+            return true;
+        Sleep(50);
+    } while (GetTickCount64() < deadline);
+    return false;
+}
+}
 
 Optimizer::Optimizer()
     : _is_optimized(false),
@@ -600,7 +758,6 @@ Optimizer::Optimizer()
       _waiting_for_game(false),
       _launch_started(0),
       _last_helper_scan(0),
-      _last_adaptive_scan(0),
       _recovery_failed(false),
       _restoration_succeeded(false)
 {
@@ -626,12 +783,14 @@ Optimizer::Optimizer()
         _saved_tweaks->set_filter_repeat_ms(_filter_repeat_ms);
         _saved_tweaks->set_tunable_values(_mmcss_reserve_percent,
             _cpu_epp_percent, _core_parking_percent, _cpu_minimum_percent);
-        if (!_saved_tweaks->recover()) {
+        // A damaged Saved file must not keep a crashed session applied.
+        const bool saved_ready = _saved_tweaks->recover();
+        recover_journal();
+        if (!saved_ready)
+        {
             _recovery_failed = true;
             _restoration_status = _saved_tweaks->error();
         }
-        if (!_recovery_failed)
-            recover_journal();
     }
     for (size_t index = 0; index < _tweaks_enabled.size(); ++index)
         if (!_tweaks_enabled[index])
@@ -641,6 +800,15 @@ Optimizer::Optimizer()
 Optimizer::~Optimizer()
 {
     restore();
+}
+
+bool Optimizer::any_enabled(const std::vector<size_t>& group) const
+{
+    return std::any_of(group.begin(), group.end(),
+        [this](size_t index)
+        {
+            return enabled(index);
+        });
 }
 
 bool Optimizer::enabled(size_t index) const
@@ -669,7 +837,7 @@ std::vector<Optimizer::TweakSetting> Optimizer::tweak_settings() const
                              10000.0 << " ms";
                 value = timer.str();
             } else {
-                value = "Hardware minimum";
+                value = "Shortest supported";
             }
         }
         const bool adjustable=index==7 || index==23 || index==37 ||
@@ -721,7 +889,12 @@ void Optimizer::load_preferences()
                 _tweaks_enabled[index] = false;
         if (version < 5)
             _tweaks_enabled[57] = true;
-        if (version < 5) save_preferences();
+        if (version < 6)
+        {
+            // DNS has no effect on in-game ping: off once, then the user decides.
+            _tweaks_enabled[45] = false;
+            save_preferences();
+        }
     } catch (...) {}
 }
 
@@ -745,7 +918,7 @@ std::string Optimizer::hardware_fingerprint() const
         if (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)
             raw << "|gpu:" << adapter.DeviceID << ':' << adapter.DeviceString;
     }
-    ActiveAdapterInfo adapter{};
+    ActiveAdapter adapter{};
     if (active_adapter(adapter)) {
         raw << "|nic:" << adapter.device_instance;
         if (read_registry_string(HKEY_LOCAL_MACHINE, adapter.registry_path,
@@ -839,7 +1012,7 @@ bool Optimizer::save_preferences() const
         return false;
     try {
         nlohmann::json settings;
-        settings["_catalog_version"] = 5;
+        settings["_catalog_version"] = 6;
         settings["_filter_repeat_ms"] = _filter_repeat_ms;
         settings["_mmcss_reserve_percent"] = _mmcss_reserve_percent;
         settings["_cpu_epp_percent"] = _cpu_epp_percent;
@@ -978,6 +1151,20 @@ bool Optimizer::unsave_tweak(size_t index)
     return _saved_tweaks && !_recovery_failed && _saved_tweaks->remove(index);
 }
 
+bool Optimizer::unsave_and_restore(size_t index)
+{
+    const std::lock_guard<std::recursive_mutex> lock(_state_mutex);
+    if (!_saved_tweaks || _recovery_failed ||
+        !_saved_tweaks->remove_and_restore(index))
+    {
+        return false;
+    }
+    // The session treated the saved value as already set. Forget that, so the
+    // next refresh applies the tweak again for the session only.
+    _session_enabled[index] = false;
+    return true;
+}
+
 bool Optimizer::reapply_saved_tweak(size_t index, const std::string& game_path,
                                     bool confirmed, bool (*confirm_display)())
 {
@@ -992,49 +1179,105 @@ const std::string& Optimizer::saved_error() const
     return _saved_tweaks ? _saved_tweaks->error() : unavailable;
 }
 
-void Optimizer::record(bool success, const char* label)
+void Optimizer::record(bool success, size_t tweak, const char* label)
 {
     (success ? _applied : _failed).push_back(label);
-    set_status(tweak_index_for_label(label),
-               success ? TweakStatus::Applied : TweakStatus::Failed);
+    set_status(tweak, success ? TweakStatus::Applied : TweakStatus::Failed);
 }
 
 bool Optimizer::start_recovery_watchdog()
 {
-    if (_watchdog_started) return true;
+    if (_watchdog_started)
+    {
+        return true;
+    }
     char executable[MAX_PATH * 4]{};
-    if (!GetModuleFileNameA(nullptr, executable, sizeof(executable))) return false;
-    FILETIME created{}, exited{}, kernel{}, user{};
-    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return false;
-    const ULONGLONG identity = filetime_ticks(created);
-    const std::string command = std::string("\"") + executable +
-        "\" --watchdog " + std::to_string(GetCurrentProcessId()) + " " +
-        std::to_string(identity);
-    std::vector<char> mutable_command(command.begin(), command.end());
-    mutable_command.push_back('\0');
-    STARTUPINFOA startup{}; startup.cb = sizeof(startup);
-    PROCESS_INFORMATION child{};
-    const BOOL started = CreateProcessA(executable, mutable_command.data(), nullptr,
-        nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child);
-    if (!started) return false;
-    CloseHandle(child.hThread);
-    CloseHandle(child.hProcess);
-    _watchdog_started = true;
-    return true;
+    if (!GetModuleFileNameA(nullptr, executable, sizeof(executable)))
+    {
+        return false;
+    }
+    // The child inherits a real handle on this process, so it cannot miss a
+    // crash that happens before it had time to open us by PID.
+    HANDLE self = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(),
+                         GetCurrentProcess(), &self,
+                         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0))
+    {
+        return false;
+    }
+    SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE ready = CreateEventA(&inheritable, TRUE, FALSE, nullptr);
+    if (!ready)
+    {
+        CloseHandle(self);
+        return false;
+    }
+
+    SIZE_T bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+    std::vector<unsigned char> storage(bytes);
+    auto* attributes =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    HANDLE inherited[] = {self, ready};
+    bool okay = false;
+    if (InitializeProcThreadAttributeList(attributes, 1, 0, &bytes))
+    {
+        const std::string command = std::string("\"") + executable +
+            "\" --watchdog " +
+            std::to_string(reinterpret_cast<std::uintptr_t>(self)) + " " +
+            std::to_string(reinterpret_cast<std::uintptr_t>(ready));
+        std::vector<char> mutable_command(command.begin(), command.end());
+        mutable_command.push_back('\0');
+        STARTUPINFOEXA startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.lpAttributeList = attributes;
+        PROCESS_INFORMATION child{};
+        if (UpdateProcThreadAttribute(attributes, 0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited),
+                nullptr, nullptr) &&
+            CreateProcessA(executable, mutable_command.data(), nullptr, nullptr,
+                TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                nullptr, &startup.StartupInfo, &child))
+        {
+            HANDLE signals[] = {ready, child.hProcess};
+            okay = WaitForMultipleObjects(2, signals, FALSE, 10000) == WAIT_OBJECT_0;
+            CloseHandle(child.hThread);
+            CloseHandle(child.hProcess);
+        }
+        DeleteProcThreadAttributeList(attributes);
+    }
+    CloseHandle(ready);
+    CloseHandle(self);
+    _watchdog_started = okay;
+    return okay;
 }
 
 void Optimizer::set_status(size_t index, TweakStatus status)
 {
     if (index >= _tweak_status.size() || !_tweaks_enabled[index])
+    {
         return;
-    if (_tweak_status[index] == TweakStatus::Failed && status != TweakStatus::Failed)
+    }
+    const TweakStatus current = _tweak_status[index];
+    if (current == TweakStatus::Failed && status != TweakStatus::Failed)
+    {
         return;
-    if (_tweak_status[index] == TweakStatus::Applied &&
+    }
+    // A later scan that finds nothing to do must not hide a real change.
+    if ((current == TweakStatus::Applied || current == TweakStatus::Configured) &&
         (status == TweakStatus::Skipped ||
          status == TweakStatus::AlreadyConfigured ||
+         status == TweakStatus::AccessDenied ||
          status == TweakStatus::Unsupported))
+    {
         return;
+    }
     _tweak_status[index] = status;
+}
+
+void Optimizer::reset_status(size_t index)
+{
+    _tweak_status[index] = enabled(index) ? TweakStatus::On : TweakStatus::Off;
 }
 
 bool Optimizer::save_journal() const
@@ -1044,7 +1287,7 @@ bool Optimizer::save_journal() const
     try {
         nlohmann::json state;
         state["power_plan"] = _saved_power_plan_guid;
-        state["baseline_game_path"] = _baseline_game_path;
+        state["baseline_game_path"] = NebulaStorage::to_utf8(_baseline_game_path);
         state["session_power_plan"] = _session_power_plan_guid;
         state["registry"] = nlohmann::json::array();
         state["background"] = nlohmann::json::array();
@@ -1121,8 +1364,8 @@ bool Optimizer::save_journal() const
         for (const RegistryState& entry : _registry_state) {
             state["registry"].push_back({
                 {"root", entry.root == HKEY_LOCAL_MACHINE ? "HKLM" : "HKCU"},
-                {"path", entry.path}, {"name", entry.name},
-                {"type", entry.type}, {"data", entry.data},
+                {"path", entry.path}, {"name", NebulaStorage::to_utf8(entry.name)},
+                {"tweak", entry.tweak}, {"type", entry.type}, {"data", entry.data},
                 {"existed", entry.existed},
                 {"applied_type", entry.applied_type},
                 {"applied_data", entry.applied_data},
@@ -1144,13 +1387,12 @@ bool Optimizer::save_journal() const
                 {"throttling_touched", entry.throttling_touched},
                 {"memory_touched", entry.memory_touched},
                 {"boost_touched", entry.boost_touched},
-                {"compare_and_swap", entry.compare_and_swap},
                 {"applied_priority", entry.applied_priority_class},
                 {"applied_throttling_control", entry.applied_throttling_control},
                 {"applied_throttling_state", entry.applied_throttling_state},
                 {"applied_memory_priority", entry.applied_memory_priority},
                 {"applied_boost_disabled", entry.applied_boost_disabled},
-                {"adaptive", entry.adaptive}
+                {"adaptive", entry.adaptive}, {"game", entry.game}
             });
         }
         for (const PowerSettingState& entry : _power_settings) {
@@ -1170,7 +1412,7 @@ bool Optimizer::save_journal() const
                 {"applied_io_priority", entry.applied_io_priority},
                 {"cpu_sets_touched", entry.cpu_sets_touched},
                 {"io_touched", entry.io_touched},
-                {"adaptive", entry.adaptive}
+                {"adaptive", entry.adaptive}, {"game", entry.game}
             });
         }
         for (const ServiceState& entry : _service_states) {
@@ -1179,20 +1421,7 @@ bool Optimizer::save_journal() const
                 {"applied_state", entry.applied_state}, {"touched", entry.touched}
             });
         }
-        std::filesystem::create_directories(
-            std::filesystem::path(_journal_path).parent_path());
-        const std::string temporary = _journal_path + ".tmp";
-        {
-            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-            if (!file)
-                return false;
-            file << state.dump();
-            file.flush();
-            if (!file)
-                return false;
-        }
-        return MoveFileExA(temporary.c_str(), _journal_path.c_str(),
-                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        return NebulaStorage::write_durable(_journal_path, state.dump(), true);
     } catch (...) {
         return false;
     }
@@ -1200,16 +1429,21 @@ bool Optimizer::save_journal() const
 
 void Optimizer::recover_journal()
 {
-    if (GetFileAttributesA(_journal_path.c_str()) == INVALID_FILE_ATTRIBUTES)
+    if (!NebulaStorage::exists(_journal_path))
+    {
         return;
+    }
     _recovery_failed = false;
+    clear_session_state();
     try {
-        std::ifstream file(_journal_path, std::ios::binary);
         nlohmann::json state;
-        file >> state;
-        file.close();
+        if (!NebulaStorage::load_with_backup(_journal_path, state))
+        {
+            throw std::runtime_error("Unreadable recovery log");
+        }
         const std::string power = state.value("power_plan", std::string());
-        _baseline_game_path = state.value("baseline_game_path", std::string());
+        _baseline_game_path = NebulaStorage::from_utf8(
+            state.value("baseline_game_path", std::string()));
         if (power.size() >= sizeof(_saved_power_plan_guid))
             throw std::runtime_error("Invalid original power scheme in recovery log");
         std::memcpy(_saved_power_plan_guid, power.c_str(), power.size() + 1);
@@ -1234,7 +1468,8 @@ void Optimizer::recover_journal()
             entry.root = item.at("root").get<std::string>() == "HKLM"
                 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
             entry.path = item.at("path").get<std::string>();
-            entry.name = item.at("name").get<std::string>();
+            entry.name = NebulaStorage::from_utf8(item.at("name").get<std::string>());
+            entry.tweak = item.value("tweak", TWEAK_COUNT);
             entry.type = item.at("type").get<DWORD>();
             entry.data = item.at("data").get<std::vector<unsigned char>>();
             entry.existed = item.at("existed").get<bool>();
@@ -1246,7 +1481,6 @@ void Optimizer::recover_journal()
         }
         for (const auto& item : state.value("background", nlohmann::json::array())) {
             BackgroundState entry{};
-            entry.process = nullptr;
             entry.pid = item.at("pid").get<DWORD>();
             entry.created_at = item.at("created_at").get<ULONGLONG>();
             entry.priority_class = item.at("priority").get<DWORD>();
@@ -1262,7 +1496,6 @@ void Optimizer::recover_journal()
             entry.throttling_touched = item.value("throttling_touched", true);
             entry.memory_touched = item.value("memory_touched", false);
             entry.boost_touched = item.value("boost_touched", false);
-            entry.compare_and_swap = item.value("compare_and_swap", false);
             entry.applied_priority_class = item.value("applied_priority", DWORD(0));
             entry.applied_throttling_control = item.value(
                 "applied_throttling_control",
@@ -1271,6 +1504,7 @@ void Optimizer::recover_journal()
             entry.applied_memory_priority = item.value("applied_memory_priority", DWORD(0));
             entry.applied_boost_disabled = item.value("applied_boost_disabled", false);
             entry.adaptive = item.value("adaptive", false);
+            entry.game = item.value("game", false);
             _background_state.push_back(entry);
         }
         if (state.contains("display")) {
@@ -1347,6 +1581,7 @@ void Optimizer::recover_journal()
             entry.cpu_sets_touched = item.value("cpu_sets_touched", false);
             entry.io_touched = item.value("io_touched", false);
             entry.adaptive = item.value("adaptive", false);
+            entry.game = item.value("game", false);
             _advanced_processes.push_back(std::move(entry));
         }
         for (const auto& item : state.value("services", nlohmann::json::array())) {
@@ -1368,39 +1603,11 @@ void Optimizer::recover_journal()
             _dns_state.applied = widen_utf8(dns.value("applied", std::string()));
             _dns_state.touched = dns.value("touched", false);
         }
-        bool okay = restore_desktop_effects();
-        okay = restore_input_tuning() && okay;
-        okay = restore_accessibility_hotkeys() && okay;
-        okay = restore_advanced_processes() && okay;
-        okay = restore_services() && okay;
-        okay = restore_background_processes() && okay;
-        okay = restore_registry() && okay;
-        okay = restore_network() && okay;
-        if (_session_power_plan_guid.empty())
-            okay = restore_ac_power_settings() && okay;
-        else
-            _power_settings.clear();
-        okay = restore_display() && okay;
-        if (!_session_power_plan_guid.empty())
-            okay = restore_session_power_plan() && okay;
-        else if (!power.empty())
-            okay = set_power_plan(power.c_str()) && okay;
-        if (_saved_tweaks && _saved_tweaks->has_baseline())
-            okay = _saved_tweaks->restore_baseline(_baseline_game_path) && okay;
-        _baseline_game_path.clear();
-        if (okay && DeleteFileA(_journal_path.c_str())) {
-            _restoration_status = "Previous session restored";
-            _restoration_succeeded = true;
-        } else {
-            _restoration_status = "Restore incomplete - close game, then press R";
-            _recovery_failed = true;
-        }
-    } catch (...) {
-        _registry_state.clear();
-        _power_settings.clear();
-        _display_state = {};
-        _accessibility_state = {};
-        _input_tuning_state = {};
+        settle_journal(restore_session_state(), "Previous session restored");
+    }
+    catch (...)
+    {
+        clear_session_state();
         _restoration_status = "Session log unreadable - manual restore needed";
         _recovery_failed = true;
     }
@@ -1408,11 +1615,12 @@ void Optimizer::recover_journal()
 
 bool Optimizer::snapshot_registry(HKEY root, const char* path, const char* name,
                                   DWORD applied_type, const void* applied_data,
-                                  DWORD applied_size, bool& already_configured)
+                                  DWORD applied_size, size_t tweak,
+                                  bool& already_configured)
 {
     already_configured = false;
     RegistryState state{root, path, name, 0, {}, false,
-                        applied_type, {}, true};
+                        applied_type, {}, true, tweak};
     const auto* bytes = static_cast<const unsigned char*>(applied_data);
     state.applied_data.assign(bytes, bytes + applied_size);
     HKEY key = nullptr;
@@ -1449,152 +1657,135 @@ bool Optimizer::snapshot_registry(HKEY root, const char* path, const char* name,
 }
 
 bool Optimizer::set_dword(HKEY root, const char* path, const char* name,
-                          DWORD value, const char* label)
+                          DWORD value, size_t tweak, const char* label)
 {
-    bool already = false;
-    if (!snapshot_registry(root, path, name, REG_DWORD, &value,
-                           sizeof(value), already)) {
-        record(false, label);
-        return false;
-    }
-    if (already) {
-        set_status(tweak_index_for_label(label), TweakStatus::AlreadyConfigured);
-        return true;
-    }
-    bool success = write_registry(root, path, name, REG_DWORD,
-                                  &value, sizeof(value));
-    HKEY key = nullptr;
-    DWORD verified = 0, type = 0, size = sizeof(verified);
-    success = success && RegOpenKeyExA(root, path, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS &&
-        RegQueryValueExA(key, name, nullptr, &type,
-                         reinterpret_cast<BYTE*>(&verified), &size) == ERROR_SUCCESS &&
-        type == REG_DWORD && size == sizeof(verified) && verified == value;
-    if (key) RegCloseKey(key);
-    (success ? _applied : _failed).push_back(label);
-    set_status(tweak_index_for_label(label), success ? TweakStatus::Configured :
-                                                      TweakStatus::Failed);
-    return success;
+    return set_registry(root, path, name, REG_DWORD, &value, sizeof(value),
+                        tweak, label);
 }
 
 bool Optimizer::set_string(HKEY root, const char* path, const char* name,
-                           const std::string& value, const char* label)
+                           const std::string& value, size_t tweak,
+                           const char* label)
+{
+    return set_registry(root, path, name, REG_SZ, value.c_str(),
+                        static_cast<DWORD>(value.size() + 1), tweak, label);
+}
+
+bool Optimizer::set_registry(HKEY root, const char* path, const char* name,
+                             DWORD type, const void* data, DWORD size,
+                             size_t tweak, const char* label)
 {
     bool already = false;
-    if (!snapshot_registry(root, path, name, REG_SZ, value.c_str(),
-                           static_cast<DWORD>(value.size() + 1), already)) {
-        record(false, label);
+    if (!snapshot_registry(root, path, name, type, data, size, tweak, already))
+    {
+        record(false, tweak, label);
         return false;
     }
-    if (already) {
-        set_status(tweak_index_for_label(label), TweakStatus::AlreadyConfigured);
+    if (already)
+    {
+        set_status(tweak, TweakStatus::AlreadyConfigured);
         return true;
     }
-    bool success = write_registry(root, path, name, REG_SZ, value.c_str(),
-                                  static_cast<DWORD>(value.size() + 1));
-    HKEY key = nullptr;
-    DWORD type = 0, size = 0;
-    success = success && RegOpenKeyExA(root, path, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS &&
-        RegQueryValueExA(key, name, nullptr, &type, nullptr, &size) == ERROR_SUCCESS &&
-        type == REG_SZ;
-    std::vector<char> verified(success ? size : 0);
-    success = success && RegQueryValueExA(key, name, nullptr, &type,
-        reinterpret_cast<BYTE*>(verified.data()), &size) == ERROR_SUCCESS &&
-        std::string(verified.data()) == value;
-    if (key) RegCloseKey(key);
+    DWORD verified_type = 0;
+    std::vector<unsigned char> verified;
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    const bool success = write_registry(root, path, name, type, data, size) &&
+        read_registry_value(root, path, name, verified_type, verified) &&
+        verified_type == type &&
+        verified == std::vector<unsigned char>(bytes, bytes + size);
     (success ? _applied : _failed).push_back(label);
-    set_status(tweak_index_for_label(label), success ? TweakStatus::Configured :
-                                                      TweakStatus::Failed);
+    set_status(tweak, success ? TweakStatus::Configured : TweakStatus::Failed);
     return success;
 }
 
-bool Optimizer::restore_registry()
+bool Optimizer::set_directx_token(const std::string& name, const char* token,
+                                  const char* value, size_t tweak,
+                                  const char* label)
+{
+    constexpr const char* path = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
+    std::string current;
+    read_registry_string(HKEY_CURRENT_USER, path, name.c_str(), current);
+    const std::string merged = merge_directx_token(current, token, value);
+    if (!current.empty() && merged == current)
+    {
+        set_status(tweak, TweakStatus::AlreadyConfigured);
+        return true;
+    }
+    return set_string(HKEY_CURRENT_USER, path, name.c_str(), merged, tweak, label);
+}
+
+// Returns true once nothing is left to undo for this entry.
+bool Optimizer::restore_registry_entry(const RegistryState& entry)
+{
+    HKEY key = nullptr;
+    const LONG opened = RegOpenKeyExA(entry.root, entry.path.c_str(), 0,
+                                      KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND)
+    {
+        return true; // Never existed, or removed by someone else.
+    }
+    if (opened != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    RegCloseKey(key);
+
+    DWORD type = 0;
+    std::vector<unsigned char> data;
+    const bool exists = read_registry_value(entry.root, entry.path.c_str(),
+                                            entry.name.c_str(), type, data);
+    if (exists == entry.existed &&
+        (!exists || (type == entry.type && data == entry.data)))
+    {
+        return true;
+    }
+    if (entry.compare_and_swap &&
+        (!exists || type != entry.applied_type || data != entry.applied_data))
+    {
+        return true; // Changed since by the user or Windows: their value wins.
+    }
+    if (!entry.existed)
+    {
+        return RegDeleteKeyValueA(entry.root, entry.path.c_str(),
+                                  entry.name.c_str()) == ERROR_SUCCESS;
+    }
+    return write_registry(entry.root, entry.path.c_str(), entry.name.c_str(),
+                          entry.type, entry.data.data(),
+                          static_cast<DWORD>(entry.data.size())) &&
+           read_registry_value(entry.root, entry.path.c_str(),
+                               entry.name.c_str(), type, data) &&
+           type == entry.type && data == entry.data;
+}
+
+// TWEAK_COUNT means every tweak. Entries that could not be undone are kept.
+bool Optimizer::restore_registry(size_t tweak)
 {
     bool okay = true;
-    for (auto it = _registry_state.rbegin(); it != _registry_state.rend(); ++it) {
-        HKEY key = nullptr;
-        const LONG opened = RegOpenKeyExA(it->root, it->path.c_str(), 0,
-                                          KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
-        if (opened != ERROR_SUCCESS) {
-            if ((opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) &&
-                !it->existed)
-                continue;
-            if (it->compare_and_swap ||
-                RegCreateKeyExA(it->root, it->path.c_str(), 0, nullptr, 0,
-                                KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr,
-                                &key, nullptr) != ERROR_SUCCESS) {
-                okay = false;
-                continue;
-            }
-        }
-        DWORD current_type = 0;
-        DWORD current_size = 0;
-        const LONG queried = RegQueryValueExA(key, it->name.c_str(), nullptr,
-                                               &current_type, nullptr, &current_size);
-        const bool current_exists = queried == ERROR_SUCCESS;
-        std::vector<unsigned char> current_data(current_exists ? current_size : 0);
-        if (current_exists &&
-            RegQueryValueExA(key, it->name.c_str(), nullptr, &current_type,
-                             current_data.data(), &current_size) == ERROR_SUCCESS)
-            current_data.resize(current_size);
-        else if (queried != ERROR_FILE_NOT_FOUND) {
-            okay = false;
-            RegCloseKey(key);
+    for (size_t index = _registry_state.size(); index > 0; --index)
+    {
+        const RegistryState& entry = _registry_state[index - 1];
+        if (tweak != TWEAK_COUNT && entry.tweak != tweak)
+        {
             continue;
         }
-        const bool already_original = current_exists == it->existed &&
-            (!it->existed || (current_type == it->type &&
-                              current_data == it->data));
-        if (already_original) {
-            RegCloseKey(key);
-            continue;
+        if (restore_registry_entry(entry))
+        {
+            _registry_state.erase(_registry_state.begin() +
+                                  static_cast<std::ptrdiff_t>(index - 1));
         }
-        if (it->compare_and_swap &&
-            (!current_exists || current_type != it->applied_type ||
-             current_data != it->applied_data)) {
+        else
+        {
             okay = false;
-            RegCloseKey(key);
-            continue;
         }
-        LONG result = ERROR_SUCCESS;
-        if (it->existed) {
-            result = RegSetValueExA(key, it->name.c_str(), 0, it->type,
-                           it->data.empty() ? nullptr : it->data.data(),
-                           static_cast<DWORD>(it->data.size()));
-        } else {
-            result = RegDeleteValueA(key, it->name.c_str());
-            if (result == ERROR_FILE_NOT_FOUND)
-                result = ERROR_SUCCESS;
-        }
-        if (result != ERROR_SUCCESS)
-            okay = false;
-        else {
-            DWORD verified_type = 0;
-            DWORD verified_size = 0;
-            const LONG found = RegQueryValueExA(key, it->name.c_str(), nullptr,
-                                                 &verified_type, nullptr,
-                                                 &verified_size);
-            if (it->existed) {
-                std::vector<unsigned char> verified(
-                    found == ERROR_SUCCESS ? verified_size : 0);
-                if (found != ERROR_SUCCESS ||
-                    RegQueryValueExA(key, it->name.c_str(), nullptr,
-                                     &verified_type, verified.data(),
-                                     &verified_size) != ERROR_SUCCESS ||
-                    verified_type != it->type || verified != it->data)
-                    okay = false;
-            } else if (found != ERROR_FILE_NOT_FOUND)
-                okay = false;
-        }
-        RegCloseKey(key);
     }
-    _registry_state.clear();
     return okay;
 }
 
 bool Optimizer::launch_game(const std::string& game_path, bool launch_if_missing)
 {
     const DWORD attributes = GetFileAttributesA(game_path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
+    {
         _last_error = "Game executable not found: " + game_path;
         return false;
     }
@@ -1605,56 +1796,51 @@ bool Optimizer::launch_game(const std::string& game_path, bool launch_if_missing
         _stricmp(file_name.c_str(), "FortniteLauncher.exe") == 0 ||
         _stricmp(file_name.c_str(), "FortniteClient-Win64-Shipping.exe") == 0;
 
-    _target_game_path = target_game_path(game_path);
-    if (fortnite && GetFileAttributesA(_target_game_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    _target_game_path = GameProcess::target_path(game_path);
+    if (fortnite && GetFileAttributesA(_target_game_path.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
         _last_error = "Fortnite game executable not found";
         return false;
     }
 
-    // UserGpuPreferences is consumed when the process starts.  Writing it after
-    // attachment is a verified configuration change, not proof that the running
-    // game is already using that adapter preference.
-    const bool game_was_running = is_game_active(_target_game_path);
-    if (enabled(12)) {
-        const bool configured = set_string(
-            HKEY_CURRENT_USER,
-            "Software\\Microsoft\\DirectX\\UserGpuPreferences",
-            _target_game_path.c_str(), "GpuPreference=2;",
-            "High-performance GPU preference");
-        if (configured && game_was_running)
-            set_status(12, TweakStatus::RestartRequired);
-    }
-
-    if (find_target_process()) {
-        if (enabled(12) && !game_was_running)
-            set_status(12, TweakStatus::RestartRequired);
+    apply_gpu_preference();
+    if (find_target_process())
+    {
         _applied.push_back("Attached to running game");
         return true;
     }
-    if (!launch_if_missing) {
+    if (!launch_if_missing)
+    {
         _last_error = "Game closed before attachment";
         return false;
     }
 
-    if (fortnite) {
+    if (fortnite)
+    {
         char desktop[MAX_PATH]{};
         if (SHGetFolderPathA(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr,
-                             SHGFP_TYPE_CURRENT, desktop) != S_OK) {
+                             SHGFP_TYPE_CURRENT, desktop) != S_OK)
+        {
             _last_error = "Desktop folder not found";
             return false;
         }
         const std::string shortcut = std::string(desktop) + "\\Fortnite.url";
-        if (GetFileAttributesA(shortcut.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesA(shortcut.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
             _last_error = "Create a Fortnite desktop shortcut in Epic Games";
             return false;
         }
         if (reinterpret_cast<INT_PTR>(ShellExecuteA(nullptr, "open",
-                shortcut.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                shortcut.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        {
             _last_error = "Epic Games could not launch Fortnite";
             return false;
         }
         _waiting_for_game = true;
         _launch_started = GetTickCount64();
+        _launch_activity = _launch_started;
+        _launch_sampled = _launch_started;
+        _launch_io_bytes = epic_io_bytes();
         _applied.push_back("Launched through Epic Games");
         _applied.push_back("Anti-cheat excluded");
         return true;
@@ -1674,169 +1860,417 @@ bool Optimizer::launch_game(const std::string& game_path, bool launch_if_missing
         CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | NORMAL_PRIORITY_CLASS,
         nullptr, working_directory.empty() ? nullptr : working_directory.c_str(),
         &startup, &process);
-    if (!created) {
+    if (!created)
+    {
         _last_error = "Game launch failed (code " +
                       std::to_string(GetLastError()) + ")";
         return false;
     }
 
-    const bool tracked = track_process_for_restore(process.hProcess, process.dwProcessId);
-    tune_game_process(process.hProcess, tracked);
-    tune_advanced_game_process(process.hProcess, process.dwProcessId);
+    _game_pid = process.dwProcessId;
+    tune_game_process(_game_pid);
 
-    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
-        _last_error = "Game launch failed";
+    const bool resumed = ResumeThread(process.hThread) != static_cast<DWORD>(-1);
+    if (!resumed)
+    {
         TerminateProcess(process.hProcess, 1);
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
+    }
+    CloseHandle(process.hThread);
+    // Keep a handle that can only observe the game, never modify it.
+    if (resumed && !DuplicateHandle(GetCurrentProcess(), process.hProcess,
+                                    GetCurrentProcess(), &_game_process,
+                                    PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                    FALSE, 0))
+    {
+        _game_process = nullptr;
+    }
+    CloseHandle(process.hProcess);
+    if (!resumed || !_game_process)
+    {
+        _game_pid = 0;
+        _last_error = resumed ? "Game could not be monitored" : "Game launch failed";
         return false;
     }
-
-    _game_process = process.hProcess;
-    _game_pid = process.dwProcessId;
-    _game_directory = working_directory;
-    CloseHandle(process.hThread);
     _applied.push_back("Game launched");
+    scan_background_processes();
     return true;
 }
 
-bool Optimizer::track_process_for_restore(HANDLE process, DWORD pid)
+// Undoes one process entry. Returns true when nothing is left to undo, which
+// includes a process that is gone or a value someone else changed.
+bool Optimizer::restore_process(BackgroundState& entry)
 {
-    BackgroundState state{};
-    if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(),
-                         &state.process, 0, FALSE, DUPLICATE_SAME_ACCESS))
-        return false;
-    state.pid = pid;
-    FILETIME created{}, exited{}, kernel{}, user{};
-    if (!GetProcessTimes(state.process, &created, &exited, &kernel, &user)) {
-        CloseHandle(state.process);
-        return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+                                 PROCESS_SET_INFORMATION, FALSE, entry.pid);
+    if (!process)
+    {
+        return GetLastError() == ERROR_INVALID_PARAMETER;
     }
-    state.created_at = filetime_ticks(created);
-    state.priority_class = GetPriorityClass(state.process);
-    state.throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    state.throttling_known = GetProcessInformation(
-        state.process, ProcessPowerThrottling, &state.throttling,
-        sizeof(state.throttling)) != FALSE;
-    MEMORY_PRIORITY_INFORMATION memory{};
-    state.memory_known = GetProcessInformation(
-        state.process, ProcessMemoryPriority, &memory, sizeof(memory)) != FALSE;
-    state.memory_priority = memory.MemoryPriority;
-    BOOL boost_disabled = FALSE;
-    state.boost_known = GetProcessPriorityBoost(state.process, &boost_disabled) != FALSE;
-    state.priority_boost_disabled = boost_disabled != FALSE;
-    const DWORD desired_game_priority = game_priority_class();
-    state.priority_touched = enabled(14) &&
-        state.priority_class != desired_game_priority;
-    state.throttling_touched = enabled(13) && state.throttling_known &&
-        explicit_high_qos_required(state.throttling.ControlMask,
-                                   state.throttling.StateMask);
-    state.memory_touched = enabled(27) && state.memory_known &&
-        state.memory_priority < MEMORY_PRIORITY_NORMAL;
-    state.boost_touched = enabled(26) && state.boost_known &&
-        state.priority_boost_disabled;
-    state.compare_and_swap = true;
-    state.applied_priority_class = desired_game_priority;
-    const auto high_qos = explicit_high_qos_masks(state.throttling.ControlMask,
-                                                   state.throttling.StateMask);
-    state.applied_throttling_control = high_qos.control;
-    state.applied_throttling_state = high_qos.state;
-    state.applied_memory_priority = MEMORY_PRIORITY_NORMAL;
-    state.applied_boost_disabled = false;
-    if (!state.priority_class) {
-        CloseHandle(state.process);
-        return false;
-    }
-    _background_state.push_back(state);
-    if (save_journal())
+    if (!same_live_process(process, entry.created_at))
+    {
+        CloseHandle(process);
         return true;
-    _background_state.pop_back();
-    CloseHandle(state.process);
-    return false;
+    }
+    if (entry.priority_touched)
+    {
+        entry.priority_touched =
+            GetPriorityClass(process) == entry.applied_priority_class &&
+            entry.priority_class != entry.applied_priority_class &&
+            !SetPriorityClass(process, entry.priority_class);
+    }
+    if (entry.throttling_touched)
+    {
+        PROCESS_POWER_THROTTLING_STATE current{};
+        current.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        entry.throttling_touched =
+            GetProcessInformation(process, ProcessPowerThrottling, &current,
+                                  sizeof(current)) &&
+            current.ControlMask == entry.applied_throttling_control &&
+            current.StateMask == entry.applied_throttling_state &&
+            !SetProcessInformation(process, ProcessPowerThrottling,
+                                   &entry.throttling, sizeof(entry.throttling));
+    }
+    if (entry.memory_touched)
+    {
+        MEMORY_PRIORITY_INFORMATION current{};
+        MEMORY_PRIORITY_INFORMATION original{};
+        original.MemoryPriority = entry.memory_priority;
+        entry.memory_touched =
+            GetProcessInformation(process, ProcessMemoryPriority, &current,
+                                  sizeof(current)) &&
+            current.MemoryPriority == entry.applied_memory_priority &&
+            !SetProcessInformation(process, ProcessMemoryPriority, &original,
+                                   sizeof(original));
+    }
+    if (entry.boost_touched)
+    {
+        BOOL disabled = FALSE;
+        entry.boost_touched =
+            GetProcessPriorityBoost(process, &disabled) &&
+            (disabled != FALSE) == entry.applied_boost_disabled &&
+            !SetProcessPriorityBoost(process,
+                                     entry.priority_boost_disabled ? TRUE : FALSE);
+    }
+    CloseHandle(process);
+    return !entry.priority_touched && !entry.throttling_touched &&
+           !entry.memory_touched && !entry.boost_touched;
 }
 
-void Optimizer::tune_game_process(HANDLE process, bool tracked)
+bool Optimizer::restore_process(AdvancedProcessState& entry)
 {
-    if (enabled(13)) {
-        PROCESS_POWER_THROTTLING_STATE throttling{};
-        if (tracked && !_background_state.empty()) {
-            throttling = _background_state.back().throttling;
-            throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-            const auto masks = explicit_high_qos_masks(throttling.ControlMask,
-                                                        throttling.StateMask);
-            throttling.ControlMask = masks.control;
-            throttling.StateMask = masks.state;
-        }
-        if (tracked && !_background_state.back().throttling_known)
-            set_status(13, TweakStatus::Unsupported);
-        else if (tracked && !_background_state.back().throttling_touched)
-            set_status(13, TweakStatus::AlreadyConfigured);
-        else {
-            const bool written = tracked && SetProcessInformation(
-                process, ProcessPowerThrottling, &throttling,
-                sizeof(throttling)) != FALSE;
-            PROCESS_POWER_THROTTLING_STATE verified{};
-            verified.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-            const bool okay = written && GetProcessInformation(
-                process, ProcessPowerThrottling, &verified, sizeof(verified)) &&
-                verified.ControlMask == throttling.ControlMask &&
-                verified.StateMask == throttling.StateMask;
-            record(okay, "Game power throttling off");
-        }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+                                 PROCESS_SET_INFORMATION, FALSE, entry.pid);
+    if (!process)
+    {
+        return GetLastError() == ERROR_INVALID_PARAMETER;
     }
-    if (enabled(14)) {
-        if (tracked && !_background_state.back().priority_touched)
-            set_status(14, TweakStatus::AlreadyConfigured);
-        else {
-            const DWORD desired = game_priority_class();
-            record(tracked && SetPriorityClass(process, desired) != FALSE,
-                   "Game CPU priority: above normal");
-        }
+    if (!same_live_process(process, entry.created_at))
+    {
+        CloseHandle(process);
+        return true;
     }
-    if (!tracked || _background_state.empty()) {
-        if (enabled(26)) set_status(26, TweakStatus::Failed);
-        if (enabled(27)) set_status(27, TweakStatus::Failed);
-        return;
+    if (entry.io_touched)
+    {
+        ULONG current = 0;
+        entry.io_touched = query_io_priority(process, current) &&
+            current == entry.applied_io_priority &&
+            !set_io_priority(process, entry.io_priority);
     }
-    const BackgroundState& original = _background_state.back();
-    if (enabled(26)) {
-        if (!original.boost_known)
-            set_status(26, TweakStatus::Failed);
-        else if (!original.priority_boost_disabled)
-            set_status(26, TweakStatus::AlreadyConfigured);
-        else {
-            const bool okay = SetProcessPriorityBoost(process, FALSE) != FALSE;
-            set_status(26, okay ? TweakStatus::Applied : TweakStatus::Failed);
-            record(okay, "Game dynamic priority boost");
+    if (entry.cpu_sets_touched)
+    {
+        std::vector<ULONG> current;
+        entry.cpu_sets_touched = query_cpu_sets(process, current) &&
+            current == entry.applied_cpu_sets &&
+            !SetProcessDefaultCpuSets(process,
+                entry.cpu_sets.empty() ? nullptr : entry.cpu_sets.data(),
+                static_cast<ULONG>(entry.cpu_sets.size()));
+    }
+    CloseHandle(process);
+    return !entry.io_touched && !entry.cpu_sets_touched;
+}
+
+// A process setting dies with its process, so a refusal never blocks Nebula:
+// the entry stays in the journal until the process is gone.
+void Optimizer::restore_processes(ProcessGroup group)
+{
+    const auto selected = [group](bool game)
+    {
+        return group == ProcessGroup::All ||
+               game == (group == ProcessGroup::Game);
+    };
+    for (size_t index = _advanced_processes.size(); index > 0; --index)
+    {
+        AdvancedProcessState& entry = _advanced_processes[index - 1];
+        if (selected(entry.game) && restore_process(entry))
+        {
+            _advanced_processes.erase(_advanced_processes.begin() +
+                                      static_cast<std::ptrdiff_t>(index - 1));
         }
     }
-    if (enabled(27)) {
-        if (!original.memory_known)
-            set_status(27, TweakStatus::Failed);
-        else if (original.memory_priority >= MEMORY_PRIORITY_NORMAL)
-            set_status(27, TweakStatus::AlreadyConfigured);
-        else {
-            MEMORY_PRIORITY_INFORMATION memory{};
-            memory.MemoryPriority = MEMORY_PRIORITY_NORMAL;
-            const bool okay = SetProcessInformation(process, ProcessMemoryPriority,
-                                                     &memory, sizeof(memory)) != FALSE;
-            set_status(27, okay ? TweakStatus::Applied : TweakStatus::Failed);
-            record(okay, "Game memory priority normal");
+    for (size_t index = _background_state.size(); index > 0; --index)
+    {
+        BackgroundState& entry = _background_state[index - 1];
+        if (selected(entry.game) && restore_process(entry))
+        {
+            _background_state.erase(_background_state.begin() +
+                                    static_cast<std::ptrdiff_t>(index - 1));
         }
     }
 }
 
-void Optimizer::throttle_background_processes()
+// Writes the touched fields and clears the flag of any field that was refused.
+void Optimizer::apply_process(HANDLE process, BackgroundState& entry)
 {
-    if (!(enabled(11) || enabled(19) || enabled(20) || enabled(21) ||
-          enabled(22) || enabled(29) || enabled(30) || enabled(31) ||
-          enabled(32) || enabled(33) || enabled(34) || enabled(35) ||
-          enabled(36)))
+    if (entry.priority_touched)
+    {
+        entry.priority_touched =
+            SetPriorityClass(process, entry.applied_priority_class) != FALSE;
+    }
+    if (entry.throttling_touched)
+    {
+        PROCESS_POWER_THROTTLING_STATE desired{};
+        desired.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        desired.ControlMask = entry.applied_throttling_control;
+        desired.StateMask = entry.applied_throttling_state;
+        entry.throttling_touched = SetProcessInformation(process,
+            ProcessPowerThrottling, &desired, sizeof(desired)) != FALSE;
+    }
+    if (entry.memory_touched)
+    {
+        MEMORY_PRIORITY_INFORMATION desired{};
+        desired.MemoryPriority = entry.applied_memory_priority;
+        entry.memory_touched = SetProcessInformation(process,
+            ProcessMemoryPriority, &desired, sizeof(desired)) != FALSE;
+    }
+    if (entry.boost_touched)
+    {
+        entry.boost_touched = SetProcessPriorityBoost(process,
+            entry.applied_boost_disabled ? TRUE : FALSE) != FALSE;
+    }
+}
+
+void Optimizer::apply_process(HANDLE process, AdvancedProcessState& entry)
+{
+    if (entry.io_touched)
+    {
+        entry.io_touched = set_io_priority(process, entry.applied_io_priority);
+    }
+    if (entry.cpu_sets_touched)
+    {
+        entry.cpu_sets_touched = SetProcessDefaultCpuSets(process,
+            entry.applied_cpu_sets.data(),
+            static_cast<ULONG>(entry.applied_cpu_sets.size())) != FALSE;
+    }
+}
+
+bool Optimizer::read_process(HANDLE process, DWORD pid, BackgroundState& entry)
+{
+    entry = {};
+    entry.pid = pid;
+    if (!process_identity(process, entry.created_at))
+    {
+        return false;
+    }
+    entry.priority_class = GetPriorityClass(process);
+    entry.throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    entry.throttling_known = GetProcessInformation(process,
+        ProcessPowerThrottling, &entry.throttling,
+        sizeof(entry.throttling)) != FALSE;
+    MEMORY_PRIORITY_INFORMATION memory{};
+    entry.memory_known = GetProcessInformation(process, ProcessMemoryPriority,
+        &memory, sizeof(memory)) != FALSE;
+    entry.memory_priority = memory.MemoryPriority;
+    BOOL boost_disabled = FALSE;
+    entry.boost_known = GetProcessPriorityBoost(process, &boost_disabled) != FALSE;
+    entry.priority_boost_disabled = boost_disabled != FALSE;
+    return entry.priority_class != 0;
+}
+
+// Opens the game with write access once, only when something has to change, and
+// closes it at once. The anti-cheat may refuse: that is reported, not retried.
+void Optimizer::tune_game_process(DWORD pid)
+{
+    if (!any_enabled(GAME_TWEAKS))
+    {
         return;
-    // Only non-essential sync/index/update helpers are targeted. Browsers,
-    // launchers, Discord/voice, audio and device software are preserved.
-    struct Target { const char* name; size_t cpu_tweak; size_t memory_tweak; };
-    static const Target targets[] = {
+    }
+    HANDLE query = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    BackgroundState basic{};
+    if (!query || !read_process(query, pid, basic))
+    {
+        const TweakStatus status = !query && GetLastError() == ERROR_ACCESS_DENIED ?
+            TweakStatus::AccessDenied : TweakStatus::Failed;
+        for (size_t index : GAME_TWEAKS)
+        {
+            set_status(index, status);
+        }
+        if (query)
+        {
+            CloseHandle(query);
+        }
+        return;
+    }
+    basic.game = true;
+    AdvancedProcessState advanced{};
+    advanced.game = true;
+    advanced.pid = pid;
+    advanced.created_at = basic.created_at;
+
+    // Above Normal keeps the foreground preference; High can starve audio,
+    // network and storage workers while the game saturates the CPU.
+    basic.applied_priority_class = ABOVE_NORMAL_PRIORITY_CLASS;
+    basic.priority_touched = enabled(14) &&
+        basic.priority_class != ABOVE_NORMAL_PRIORITY_CLASS &&
+        basic.priority_class != HIGH_PRIORITY_CLASS;
+    const auto high_qos = explicit_high_qos_masks(basic.throttling.ControlMask,
+                                                  basic.throttling.StateMask);
+    basic.applied_throttling_control = high_qos.control;
+    basic.applied_throttling_state = high_qos.state;
+    basic.throttling_touched = enabled(13) && basic.throttling_known &&
+        explicit_high_qos_required(basic.throttling.ControlMask,
+                                   basic.throttling.StateMask);
+    basic.applied_boost_disabled = false;
+    basic.boost_touched = enabled(26) && basic.boost_known &&
+        basic.priority_boost_disabled;
+    basic.applied_memory_priority = MEMORY_PRIORITY_NORMAL;
+    basic.memory_touched = enabled(27) && basic.memory_known &&
+        basic.memory_priority < MEMORY_PRIORITY_NORMAL;
+
+    bool sets_known = false;
+    if (enabled(54))
+    {
+        advanced.applied_cpu_sets = cpu_sets_by_efficiency(query, true);
+        sets_known = !advanced.applied_cpu_sets.empty() &&
+            query_cpu_sets(query, advanced.cpu_sets);
+        advanced.cpu_sets_touched = sets_known && advanced.cpu_sets.empty();
+    }
+    bool io_known = false;
+    if (enabled(55))
+    {
+        io_known = query_io_priority(query, advanced.io_priority);
+        advanced.applied_io_priority = 3;
+        advanced.io_touched = io_known && advanced.io_priority < 3;
+    }
+    CloseHandle(query);
+
+    set_status(13, basic.throttling_known ? TweakStatus::AlreadyConfigured :
+                                            TweakStatus::Unsupported);
+    set_status(14, TweakStatus::AlreadyConfigured);
+    set_status(26, basic.boost_known ? TweakStatus::AlreadyConfigured :
+                                       TweakStatus::Unsupported);
+    set_status(27, basic.memory_known ? TweakStatus::AlreadyConfigured :
+                                        TweakStatus::Unsupported);
+    set_status(54, sets_known ? TweakStatus::AlreadyConfigured :
+                                TweakStatus::Unsupported);
+    set_status(55, io_known ? TweakStatus::AlreadyConfigured :
+                              TweakStatus::Unsupported);
+
+    struct Change
+    {
+        size_t tweak;
+        bool wanted;
+        const char* label;
+    };
+    const std::array<Change, 6> changes{{
+        {13, basic.throttling_touched, "Game power throttling off"},
+        {14, basic.priority_touched, "Game CPU priority: above normal"},
+        {26, basic.boost_touched, "Game dynamic priority boost"},
+        {27, basic.memory_touched, "Game memory priority normal"},
+        {54, advanced.cpu_sets_touched, "Game on performance cores"},
+        {55, advanced.io_touched, "High game I/O priority"}
+    }};
+    const bool basic_needed = basic.priority_touched || basic.throttling_touched ||
+                              basic.boost_touched || basic.memory_touched;
+    const bool advanced_needed = advanced.cpu_sets_touched || advanced.io_touched;
+    if (!basic_needed && !advanced_needed)
+    {
+        return;
+    }
+
+    if (basic_needed)
+    {
+        _background_state.push_back(basic);
+    }
+    if (advanced_needed)
+    {
+        _advanced_processes.push_back(advanced);
+    }
+    TweakStatus refused = TweakStatus::Failed;
+    HANDLE process = save_journal() ?
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+                    FALSE, pid) : nullptr;
+    if (process && same_live_process(process, basic.created_at))
+    {
+        SetLastError(ERROR_SUCCESS);
+        apply_process(process, basic);
+        if (GetLastError() == ERROR_ACCESS_DENIED)
+        {
+            refused = TweakStatus::AccessDenied;
+        }
+        apply_process(process, advanced);
+    }
+    else
+    {
+        if (!process && GetLastError() == ERROR_ACCESS_DENIED)
+        {
+            refused = TweakStatus::AccessDenied;
+        }
+        basic.priority_touched = basic.throttling_touched = false;
+        basic.memory_touched = basic.boost_touched = false;
+        advanced.io_touched = advanced.cpu_sets_touched = false;
+    }
+    if (process)
+    {
+        CloseHandle(process);
+    }
+    const std::array<bool, 6> written{{basic.throttling_touched,
+        basic.priority_touched, basic.boost_touched, basic.memory_touched,
+        advanced.cpu_sets_touched, advanced.io_touched}};
+    for (size_t index = 0; index < changes.size(); ++index)
+    {
+        if (!changes[index].wanted)
+        {
+            continue;
+        }
+        _tweak_status[changes[index].tweak] =
+            written[index] ? TweakStatus::Applied : refused;
+        (written[index] ? _applied : _failed).push_back(changes[index].label);
+    }
+    if (basic_needed)
+    {
+        _background_state.back() = basic;
+        if (!basic.priority_touched && !basic.throttling_touched &&
+            !basic.memory_touched && !basic.boost_touched)
+        {
+            _background_state.pop_back();
+        }
+    }
+    if (advanced_needed)
+    {
+        _advanced_processes.back() = advanced;
+        if (!advanced.io_touched && !advanced.cpu_sets_touched)
+        {
+            _advanced_processes.pop_back();
+        }
+    }
+}
+
+// One pass over the process list for every background tweak: one snapshot, one
+// window enumeration, one journal write, then the changes.
+void Optimizer::scan_background_processes()
+{
+    _last_helper_scan = GetTickCount64();
+    if (!any_enabled(BACKGROUND_TWEAKS))
+    {
+        return;
+    }
+    struct Helper
+    {
+        const char* name;
+        size_t cpu_tweak;
+        size_t memory_tweak;
+    };
+    static const Helper helpers[] = {
         {"OneDrive.exe", 11, 29}, {"Dropbox.exe", 11, 29},
         {"GoogleDriveFS.exe", 11, 29}, {"iCloudDrive.exe", 11, 29},
         {"SearchIndexer.exe", 19, 30}, {"SearchProtocolHost.exe", 19, 30},
@@ -1846,288 +2280,374 @@ void Optimizer::throttle_background_processes()
         {"AdobeUpdateService.exe", 22, 33}, {"CCXProcess.exe", 22, 33},
         {"Creative Cloud.exe", 22, 33},
         {"MicrosoftEdgeUpdate.exe", 34, 36},
-        {"GoogleUpdater.exe", 34, 36},
-        {"GoogleUpdate.exe", 34, 36}
+        {"GoogleUpdater.exe", 34, 36}, {"GoogleUpdate.exe", 34, 36}
+    };
+    static const std::vector<const char*> background_io = {
+        "OneDrive.exe", "Dropbox.exe", "GoogleDriveFS.exe", "iCloudDrive.exe",
+        "SearchIndexer.exe", "SearchProtocolHost.exe", "SearchFilterHost.exe",
+        "CCXProcess.exe", "Creative Cloud.exe", "AdobeUpdateService.exe",
+        "MicrosoftEdgeUpdate.exe", "GoogleUpdater.exe", "GoogleUpdate.exe"
+    };
+    static const std::vector<const char*> browsers = {
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+        "opera.exe", "vivaldi.exe"
+    };
+    static const std::vector<const char*> maintenance = {
+        "TiWorker.exe", "MoUsoCoreWorker.exe", "UsoClient.exe",
+        "CompatTelRunner.exe", "MicrosoftEdgeUpdate.exe",
+        "GoogleUpdater.exe", "GoogleUpdate.exe", "AdobeUpdateService.exe"
+    };
+    static const std::vector<const char*> gamebar = {
+        "GameBar.exe", "GameBarFTServer.exe", "GameBarPresenceWriter.exe",
+        "XboxGameBarWidgets.exe"
     };
 
+    struct Running
+    {
+        DWORD pid;
+        std::string name;
+    };
+    std::vector<Running> processes;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE)
+    {
         return;
-    PROCESSENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    if (Process32First(snapshot, &entry)) {
-        do {
-            const Target* target = nullptr;
-            for (const Target& candidate : targets) {
-                if (_stricmp(entry.szExeFile, candidate.name) == 0) {
-                    target = &candidate;
-                    break;
-                }
-            }
-            if (!target || (!enabled(target->cpu_tweak) &&
-                            !enabled(target->memory_tweak) &&
-                            !(target->cpu_tweak == 34 && enabled(35))))
-                continue;
-
-            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                                         PROCESS_SET_INFORMATION,
-                                         FALSE, entry.th32ProcessID);
-            if (!process) {
-                const TweakStatus unavailable = GetLastError() == ERROR_ACCESS_DENIED ?
-                    TweakStatus::AccessDenied : TweakStatus::Failed;
-                if (enabled(target->memory_tweak))
-                    set_status(target->memory_tweak, unavailable);
-                if (target->cpu_tweak == 34 && enabled(34))
-                    set_status(34, unavailable);
-                if (target->cpu_tweak == 34 && enabled(35))
-                    set_status(35, unavailable);
-                continue;
-            }
-            BackgroundState state{};
-            state.process = process;
-            state.pid = entry.th32ProcessID;
-            FILETIME created{}, exited{}, kernel{}, user{};
-            if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) {
-                CloseHandle(process);
-                continue;
-            }
-            state.created_at = filetime_ticks(created);
-            const bool already_tracked = std::any_of(
-                _background_state.begin(), _background_state.end(),
-                [&](const BackgroundState& previous) {
-                    return previous.pid == state.pid &&
-                           previous.created_at == state.created_at;
-                });
-            if (already_tracked) {
-                CloseHandle(process);
-                continue;
-            }
-            state.priority_class = GetPriorityClass(process);
-            if (!state.priority_class) {
-                CloseHandle(process);
-                continue;
-            }
-            state.throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-            state.throttling_known = GetProcessInformation(
-                process, ProcessPowerThrottling, &state.throttling,
-                sizeof(state.throttling)) != FALSE;
-            if (target->cpu_tweak == 34 && enabled(35) &&
-                !state.throttling_known)
-                set_status(35, TweakStatus::Unsupported);
-            MEMORY_PRIORITY_INFORMATION memory{};
-            state.memory_known = GetProcessInformation(
-                process, ProcessMemoryPriority, &memory, sizeof(memory)) != FALSE;
-            if (enabled(target->memory_tweak) && !state.memory_known)
-                set_status(target->memory_tweak, TweakStatus::Unsupported);
-            state.memory_priority = memory.MemoryPriority;
-            BOOL boost_disabled = FALSE;
-            state.boost_known = GetProcessPriorityBoost(process, &boost_disabled) != FALSE;
-            state.priority_boost_disabled = boost_disabled != FALSE;
-            state.priority_touched = enabled(target->cpu_tweak) &&
-                state.priority_class != BELOW_NORMAL_PRIORITY_CLASS &&
-                state.priority_class != IDLE_PRIORITY_CLASS;
-            state.throttling_touched = state.throttling_known &&
-                target->cpu_tweak == 34 && enabled(35) &&
-                (!(state.throttling.ControlMask &
-                   PROCESS_POWER_THROTTLING_EXECUTION_SPEED) ||
-                 !(state.throttling.StateMask &
-                   PROCESS_POWER_THROTTLING_EXECUTION_SPEED));
-            const DWORD desired_memory = target->memory_tweak == 36 ?
-                MEMORY_PRIORITY_LOW : MEMORY_PRIORITY_BELOW_NORMAL;
-            state.memory_touched = enabled(target->memory_tweak) &&
-                state.memory_known && state.memory_priority > desired_memory;
-            state.compare_and_swap = true;
-            state.applied_priority_class = BELOW_NORMAL_PRIORITY_CLASS;
-            state.applied_throttling_control = state.throttling.ControlMask |
-                PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-            state.applied_throttling_state = state.throttling.StateMask |
-                PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-            state.applied_memory_priority = desired_memory;
-            state.applied_boost_disabled = state.priority_boost_disabled;
-
-            if (!state.priority_touched && !state.throttling_touched &&
-                !state.memory_touched) {
-                CloseHandle(process);
-                continue;
-            }
-
-            _background_state.push_back(state);
-            if (!save_journal()) {
-                _background_state.pop_back();
-                CloseHandle(process);
-                _failed.push_back(std::string("Could not track: ") + entry.szExeFile);
-                continue;
-            }
-
-            bool changed = false;
-            if (enabled(target->cpu_tweak)) {
-                const bool needs_cpu = state.priority_class != BELOW_NORMAL_PRIORITY_CLASS &&
-                                       state.priority_class != IDLE_PRIORITY_CLASS;
-                const bool cpu_ok = !needs_cpu ||
-                    SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS) != FALSE;
-                if (target->cpu_tweak == 34)
-                    set_status(34, !cpu_ok ? TweakStatus::Failed :
-                               needs_cpu ? TweakStatus::Applied : TweakStatus::Skipped);
-                else
-                    set_status(target->cpu_tweak, !cpu_ok ? TweakStatus::Failed :
-                               needs_cpu ? TweakStatus::Applied : TweakStatus::Skipped);
-                changed = changed || (needs_cpu && cpu_ok);
-            }
-            if (target->cpu_tweak == 34 && enabled(35)) {
-                const bool needs_eco = state.throttling_known &&
-                    (!(state.throttling.ControlMask &
-                       PROCESS_POWER_THROTTLING_EXECUTION_SPEED) ||
-                     !(state.throttling.StateMask &
-                       PROCESS_POWER_THROTTLING_EXECUTION_SPEED));
-                PROCESS_POWER_THROTTLING_STATE eco = state.throttling;
-                eco.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-                const auto masks = explicit_eco_qos_masks(eco.ControlMask,
-                                                           eco.StateMask);
-                eco.ControlMask = masks.control;
-                eco.StateMask = masks.state;
-                const bool eco_ok = state.throttling_known &&
-                    (!needs_eco || (state.throttling_touched &&
-                     SetProcessInformation(process, ProcessPowerThrottling,
-                                           &eco, sizeof(eco)) != FALSE));
-                set_status(35, !eco_ok ? TweakStatus::Failed :
-                           needs_eco ? TweakStatus::Applied : TweakStatus::Skipped);
-                changed = changed || (needs_eco && eco_ok);
-            }
-            if (enabled(target->memory_tweak)) {
-                const DWORD desired = target->memory_tweak == 36 ?
-                    MEMORY_PRIORITY_LOW : MEMORY_PRIORITY_BELOW_NORMAL;
-                const bool needs_memory = state.memory_known &&
-                    state.memory_priority > desired;
-                MEMORY_PRIORITY_INFORMATION target_memory{};
-                target_memory.MemoryPriority = desired;
-                const bool memory_ok = state.memory_known &&
-                    (!needs_memory || SetProcessInformation(process, ProcessMemoryPriority,
-                                                             &target_memory,
-                                                             sizeof(target_memory)) != FALSE);
-                set_status(target->memory_tweak, !memory_ok ? TweakStatus::Failed :
-                           needs_memory ? TweakStatus::Applied : TweakStatus::Skipped);
-                changed = changed || (needs_memory && memory_ok);
-            }
-            if (changed) {
-                _applied.push_back(std::string("Background load reduced: ") + entry.szExeFile);
-            } else {
-                _background_state.pop_back();
-                save_journal();
-                CloseHandle(process);
-            }
-        } while (Process32Next(snapshot, &entry));
+    }
+    PROCESSENTRY32 item{};
+    item.dwSize = sizeof(item);
+    for (BOOL more = Process32First(snapshot, &item); more;
+         more = Process32Next(snapshot, &item))
+    {
+        if (item.th32ProcessID > 4 && item.th32ProcessID != _game_pid)
+        {
+            processes.push_back({item.th32ProcessID, item.szExeFile});
+        }
     }
     CloseHandle(snapshot);
-}
 
-bool Optimizer::restore_background_processes()
-{
-    bool okay = true;
-    for (auto item = _background_state.rbegin();
-         item != _background_state.rend(); ++item) {
-        const BackgroundState& state = *item;
-        if (!state.priority_touched && !state.throttling_touched &&
-            !state.memory_touched && !state.boost_touched) {
-            if (state.process)
-                CloseHandle(state.process);
+    // Guards need to know who is visible or audible. If the audio query fails,
+    // no guard is applied rather than risking someone's music.
+    std::unordered_set<DWORD> busy = visible_processes();
+    const bool guards = _game_process && add_audible_processes(busy);
+    std::unordered_set<std::string> busy_browsers;
+    std::unordered_map<DWORD, std::string> browser_paths;
+    for (const Running& running : processes)
+    {
+        if (!guards || !name_in(running.name.c_str(), browsers))
+        {
             continue;
         }
-        HANDLE process = state.process;
-        if (!process) {
-            process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                                  PROCESS_SET_INFORMATION | SYNCHRONIZE,
-                                  FALSE, state.pid);
-            if (!process) {
-                if (GetLastError() != ERROR_INVALID_PARAMETER)
-                    okay = false;
+        const std::string path = process_image(running.pid);
+        browser_paths[running.pid] = path;
+        if (busy.count(running.pid))
+        {
+            busy_browsers.insert(path);
+        }
+    }
+    for (const auto& browser : browser_paths)
+    {
+        // A tab renderer has no window of its own: the family decides.
+        if (browser.second.empty() || busy_browsers.count(browser.second))
+        {
+            busy.insert(browser.first);
+        }
+    }
+    prune_background(guards ? &busy : nullptr);
+
+    struct Work
+    {
+        HANDLE process = nullptr;
+        BackgroundState basic;
+        AdvancedProcessState advanced;
+        std::vector<size_t> cpu;
+        std::vector<size_t> eco;
+        std::vector<size_t> memory;
+        std::vector<size_t> io;
+        std::vector<size_t> sets;
+    };
+    std::vector<Work> work;
+    std::array<bool, TWEAK_COUNT> seen{};
+    std::array<bool, TWEAK_COUNT> changed{};
+    std::array<bool, TWEAK_COUNT> refused{};
+    std::array<bool, TWEAK_COUNT> failed{};
+    bool hybrid = false;
+
+    for (const Running& running : processes)
+    {
+        Work job;
+        const char* name = running.name.c_str();
+        DWORD memory_level = MEMORY_PRIORITY_NORMAL;
+        const auto want = [this, &seen](std::vector<size_t>& list, size_t tweak)
+        {
+            if (enabled(tweak))
+            {
+                list.push_back(tweak);
+                seen[tweak] = true;
+            }
+        };
+        for (const Helper& helper : helpers)
+        {
+            if (_stricmp(name, helper.name) != 0)
+            {
                 continue;
             }
-        }
-        FILETIME created{}, exited{}, kernel{}, user{};
-        DWORD exit_code = 0;
-        const bool readable = GetProcessTimes(process, &created, &exited,
-                                              &kernel, &user) &&
-                              GetExitCodeProcess(process, &exit_code);
-        if (!readable)
-            okay = false;
-        if (readable && filetime_ticks(created) == state.created_at &&
-            exit_code == STILL_ACTIVE) {
-            const DWORD current_priority = GetPriorityClass(process);
-            if (state.priority_touched && state.priority_class) {
-                if (!current_priority)
-                    okay = false;
-                else if (current_priority != state.priority_class) {
-                    if (state.compare_and_swap &&
-                        current_priority != state.applied_priority_class)
-                        okay = false;
-                    else if (!SetPriorityClass(process, state.priority_class) ||
-                             GetPriorityClass(process) != state.priority_class)
-                        okay = false;
-                }
+            want(job.cpu, helper.cpu_tweak);
+            want(job.memory, helper.memory_tweak);
+            if (!job.memory.empty())
+            {
+                memory_level = helper.memory_tweak == 36 ?
+                    MEMORY_PRIORITY_LOW : MEMORY_PRIORITY_BELOW_NORMAL;
             }
-            if (state.throttling_touched && state.throttling_known) {
-                PROCESS_POWER_THROTTLING_STATE original = state.throttling;
-                PROCESS_POWER_THROTTLING_STATE current{};
-                current.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-                if (!GetProcessInformation(process, ProcessPowerThrottling,
-                                           &current, sizeof(current)))
-                    okay = false;
-                else if (current.ControlMask != original.ControlMask ||
-                         current.StateMask != original.StateMask) {
-                    if (state.compare_and_swap &&
-                        (current.ControlMask != state.applied_throttling_control ||
-                         current.StateMask != state.applied_throttling_state))
-                        okay = false;
-                    else if (!SetProcessInformation(process, ProcessPowerThrottling,
-                                                    &original, sizeof(original)))
-                        okay = false;
-                }
-            }
-            if (state.memory_touched && state.memory_known) {
-                MEMORY_PRIORITY_INFORMATION current{};
-                if (!GetProcessInformation(process, ProcessMemoryPriority,
-                                           &current, sizeof(current)))
-                    okay = false;
-                else if (current.MemoryPriority != state.memory_priority) {
-                    MEMORY_PRIORITY_INFORMATION original{};
-                    original.MemoryPriority = state.memory_priority;
-                    if (state.compare_and_swap &&
-                        current.MemoryPriority != state.applied_memory_priority)
-                        okay = false;
-                    else {
-                        MEMORY_PRIORITY_INFORMATION verified{};
-                        if (!SetProcessInformation(process, ProcessMemoryPriority,
-                                                   &original, sizeof(original)) ||
-                            !GetProcessInformation(process, ProcessMemoryPriority,
-                                                   &verified, sizeof(verified)) ||
-                            verified.MemoryPriority != state.memory_priority)
-                            okay = false;
-                    }
-                }
-            }
-            if (state.boost_touched && state.boost_known) {
-                BOOL disabled = FALSE;
-                if (!GetProcessPriorityBoost(process, &disabled))
-                    okay = false;
-                else if ((disabled != FALSE) != state.priority_boost_disabled) {
-                    if (state.compare_and_swap &&
-                        (disabled != FALSE) != state.applied_boost_disabled)
-                        okay = false;
-                    else {
-                        BOOL verified = FALSE;
-                        if (!SetProcessPriorityBoost(
-                                 process, state.priority_boost_disabled ? TRUE : FALSE) ||
-                            !GetProcessPriorityBoost(process, &verified) ||
-                            (verified != FALSE) != state.priority_boost_disabled)
-                            okay = false;
-                    }
-                }
+            if (helper.cpu_tweak == 34)
+            {
+                want(job.eco, 35);
             }
         }
-        CloseHandle(process);
+        const bool helper = !job.cpu.empty() || !job.memory.empty() ||
+            std::any_of(std::begin(helpers), std::end(helpers),
+                [name](const Helper& known)
+                {
+                    return _stricmp(name, known.name) == 0;
+                });
+        if (name_in(name, background_io))
+        {
+            want(job.io, 56);
+        }
+        const bool browser = name_in(name, browsers);
+        const bool worker = name_in(name, maintenance);
+        const bool bar = name_in(name, gamebar);
+        bool guarded = false;
+        if (guards && (helper || browser || worker || bar) &&
+            !busy.count(running.pid))
+        {
+            guarded = true;
+            const auto guard = [&](size_t tweak)
+            {
+                want(job.cpu, tweak);
+                want(job.eco, tweak);
+            };
+            guard(60);
+            if (browser)
+            {
+                guard(64);
+            }
+            if (worker)
+            {
+                guard(65);
+            }
+            if (bar && enabled(2) && enabled(3))
+            {
+                guard(66);
+            }
+            want(job.memory, 62);
+            if (!job.memory.empty())
+            {
+                memory_level = (std::min)(memory_level,
+                                          DWORD(MEMORY_PRIORITY_BELOW_NORMAL));
+            }
+            want(job.io, 61);
+            want(job.sets, 63);
+        }
+        std::vector<size_t> all;
+        for (const auto* list : {&job.cpu, &job.eco, &job.memory, &job.io, &job.sets})
+        {
+            all.insert(all.end(), list->begin(), list->end());
+        }
+        if (all.empty())
+        {
+            continue;
+        }
+
+        job.process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+                                  PROCESS_SET_INFORMATION, FALSE, running.pid);
+        if (!job.process || !read_process(job.process, running.pid, job.basic))
+        {
+            if (job.process)
+            {
+                CloseHandle(job.process);
+            }
+            else if (GetLastError() == ERROR_ACCESS_DENIED)
+            {
+                for (size_t tweak : all)
+                {
+                    refused[tweak] = true;
+                }
+            }
+            continue;
+        }
+        BackgroundState& basic = job.basic;
+        AdvancedProcessState& advanced = job.advanced;
+        const auto tracked = [&basic](const auto& entry)
+        {
+            return entry.pid == basic.pid && entry.created_at == basic.created_at;
+        };
+        if (std::any_of(_background_state.begin(), _background_state.end(), tracked) ||
+            std::any_of(_advanced_processes.begin(), _advanced_processes.end(), tracked))
+        {
+            for (size_t tweak : all)
+            {
+                changed[tweak] = changed[tweak] ||
+                    _tweak_status[tweak] == TweakStatus::Applied;
+            }
+            CloseHandle(job.process);
+            continue;
+        }
+
+        basic.adaptive = guarded;
+        basic.applied_priority_class = BELOW_NORMAL_PRIORITY_CLASS;
+        basic.priority_touched = !job.cpu.empty() &&
+            basic.priority_class != BELOW_NORMAL_PRIORITY_CLASS &&
+            basic.priority_class != IDLE_PRIORITY_CLASS;
+        const auto eco = explicit_eco_qos_masks(basic.throttling.ControlMask,
+                                                basic.throttling.StateMask);
+        basic.applied_throttling_control = eco.control;
+        basic.applied_throttling_state = eco.state;
+        basic.throttling_touched = !job.eco.empty() && basic.throttling_known &&
+            (basic.throttling.ControlMask != eco.control ||
+             basic.throttling.StateMask != eco.state);
+        basic.applied_memory_priority = memory_level;
+        basic.memory_touched = !job.memory.empty() && basic.memory_known &&
+            basic.memory_priority > memory_level;
+
+        advanced.pid = basic.pid;
+        advanced.created_at = basic.created_at;
+        advanced.adaptive = guarded;
+        advanced.io_touched = !job.io.empty() &&
+            query_io_priority(job.process, advanced.io_priority) &&
+            advanced.io_priority > 0;
+        if (!job.sets.empty())
+        {
+            advanced.applied_cpu_sets = cpu_sets_by_efficiency(job.process, false);
+            hybrid = hybrid || !advanced.applied_cpu_sets.empty();
+            // An affinity someone already chose is left alone.
+            advanced.cpu_sets_touched = !advanced.applied_cpu_sets.empty() &&
+                query_cpu_sets(job.process, advanced.cpu_sets) &&
+                advanced.cpu_sets.empty();
+        }
+        if (basic.priority_touched || basic.throttling_touched ||
+            basic.memory_touched || advanced.io_touched || advanced.cpu_sets_touched)
+        {
+            work.push_back(std::move(job));
+        }
+        else
+        {
+            CloseHandle(job.process);
+        }
     }
-    _background_state.clear();
-    return okay;
+
+    const size_t first_basic = _background_state.size();
+    const size_t first_advanced = _advanced_processes.size();
+    for (const Work& job : work)
+    {
+        _background_state.push_back(job.basic);
+        _advanced_processes.push_back(job.advanced);
+    }
+    const bool logged = work.empty() || save_journal();
+    _background_state.resize(first_basic);
+    _advanced_processes.resize(first_advanced);
+    for (Work& job : work)
+    {
+        const BackgroundState planned = job.basic;
+        const AdvancedProcessState planned_advanced = job.advanced;
+        if (logged)
+        {
+            apply_process(job.process, job.basic);
+            apply_process(job.process, job.advanced);
+        }
+        CloseHandle(job.process);
+        const auto report = [&](const std::vector<size_t>& tweaks, bool wanted,
+                                bool written)
+        {
+            for (size_t tweak : tweaks)
+            {
+                changed[tweak] = changed[tweak] || (wanted && logged && written);
+                failed[tweak] = failed[tweak] || (wanted && !(logged && written));
+            }
+        };
+        report(job.cpu, planned.priority_touched, job.basic.priority_touched);
+        report(job.eco, planned.throttling_touched, job.basic.throttling_touched);
+        report(job.memory, planned.memory_touched, job.basic.memory_touched);
+        report(job.io, planned_advanced.io_touched, job.advanced.io_touched);
+        report(job.sets, planned_advanced.cpu_sets_touched,
+               job.advanced.cpu_sets_touched);
+        if (!logged)
+        {
+            continue;
+        }
+        if (job.basic.priority_touched || job.basic.throttling_touched ||
+            job.basic.memory_touched)
+        {
+            _background_state.push_back(job.basic);
+        }
+        if (job.advanced.io_touched || job.advanced.cpu_sets_touched)
+        {
+            _advanced_processes.push_back(job.advanced);
+        }
+    }
+
+    for (size_t tweak : BACKGROUND_TWEAKS)
+    {
+        if (!enabled(tweak))
+        {
+            continue;
+        }
+        if (changed[tweak])
+        {
+            set_status(tweak, TweakStatus::Applied);
+        }
+        else if (failed[tweak])
+        {
+            set_status(tweak, TweakStatus::Failed);
+        }
+        else if (refused[tweak])
+        {
+            set_status(tweak, TweakStatus::AccessDenied);
+        }
+        else if (tweak == 63 && seen[tweak] && !hybrid)
+        {
+            set_status(tweak, TweakStatus::Unsupported);
+        }
+        else
+        {
+            set_status(tweak, seen[tweak] ? TweakStatus::AlreadyConfigured :
+                                            TweakStatus::Skipped);
+        }
+    }
+    if (!work.empty())
+    {
+        _applied.push_back("Background load reduced: " +
+                           std::to_string(work.size()) + " processes");
+    }
+}
+
+// Forgets dead processes and releases a guarded one that became visible or
+// audible since the last pass.
+void Optimizer::prune_background(const std::unordered_set<DWORD>* busy)
+{
+    const auto finished = [busy](auto& entry)
+    {
+        if (entry.game)
+        {
+            return false;
+        }
+        if (entry.adaptive && busy && busy->count(entry.pid))
+        {
+            return restore_process(entry);
+        }
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                     entry.pid);
+        if (!process)
+        {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        const bool gone = !same_live_process(process, entry.created_at);
+        CloseHandle(process);
+        return gone;
+    };
+    _background_state.erase(std::remove_if(_background_state.begin(),
+        _background_state.end(), finished), _background_state.end());
+    _advanced_processes.erase(std::remove_if(_advanced_processes.begin(),
+        _advanced_processes.end(), finished), _advanced_processes.end());
 }
 
 bool Optimizer::set_ac_power_setting(unsigned int kind, DWORD value,
@@ -2141,7 +2661,7 @@ bool Optimizer::set_ac_power_setting(unsigned int kind, DWORD value,
     GUID* active = nullptr;
     if (PowerGetActiveScheme(nullptr, &active) != ERROR_SUCCESS || !active) {
         set_status(tweak, TweakStatus::Failed);
-        record(false, label);
+        record(false, tweak, label);
         return false;
     }
     const GUID scheme = *active;
@@ -2165,11 +2685,14 @@ bool Optimizer::set_ac_power_setting(unsigned int kind, DWORD value,
         else {
             set_status(tweak, read_result == ERROR_ACCESS_DENIED ?
                        TweakStatus::AccessDenied : TweakStatus::Failed);
-            record(false, label);
+            record(false, tweak, label);
         }
         return false;
     }
-    if (original == value || (kind == 2 && original != 0)) {
+    // Never weaken a plan that is already at least as strong as our target.
+    const bool stronger = (kind == 0 && original < value) ||
+        ((kind == 3 || kind == 4 || kind == 7) && original > value);
+    if (original == value || stronger || (kind == 2 && original != 0)) {
         set_status(tweak, TweakStatus::AlreadyConfigured);
         return true;
     }
@@ -2177,7 +2700,7 @@ bool Optimizer::set_ac_power_setting(unsigned int kind, DWORD value,
     if (!save_journal()) {
         _power_settings.pop_back();
         set_status(tweak, TweakStatus::Failed);
-        record(false, label);
+        record(false, tweak, label);
         return false;
     }
     DWORD verified = 0;
@@ -2188,48 +2711,255 @@ bool Optimizer::set_ac_power_setting(unsigned int kind, DWORD value,
                                                setting, &verified) == ERROR_SUCCESS &&
                          verified == value;
     set_status(tweak, changed ? TweakStatus::Applied : TweakStatus::Failed);
-    record(changed, label);
+    record(changed, tweak, label);
     return changed;
 }
 
-bool Optimizer::restore_ac_power_settings()
+bool Optimizer::restore_power_setting(const PowerSettingState& entry)
+{
+    const GUID* subgroup = power_subgroup(entry.kind);
+    const GUID* setting = power_setting(entry.kind);
+    DWORD current = 0;
+    if (!subgroup || !setting ||
+        PowerReadACValueIndex(nullptr, &entry.scheme, subgroup, setting,
+                              &current) != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    if (current == entry.original ||
+        (entry.compare_and_swap && current != entry.applied))
+    {
+        return true;
+    }
+    if (PowerWriteACValueIndex(nullptr, &entry.scheme, subgroup, setting,
+                               entry.original) != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    GUID* active = nullptr;
+    if (PowerGetActiveScheme(nullptr, &active) == ERROR_SUCCESS && active)
+    {
+        const bool in_effect = IsEqualGUID(*active, entry.scheme);
+        LocalFree(active);
+        if (in_effect)
+        {
+            PowerSetActiveScheme(nullptr, &entry.scheme);
+        }
+    }
+    return PowerReadACValueIndex(nullptr, &entry.scheme, subgroup, setting,
+                                 &current) == ERROR_SUCCESS &&
+           current == entry.original;
+}
+
+bool Optimizer::restore_ac_power_settings(size_t tweak)
 {
     bool okay = true;
-    for (auto item = _power_settings.rbegin(); item != _power_settings.rend(); ++item) {
-        const GUID* subgroup = power_subgroup(item->kind);
-        const GUID* setting = power_setting(item->kind);
-        DWORD current = 0;
-        if (!subgroup || !setting ||
-            PowerReadACValueIndex(nullptr, &item->scheme, subgroup, setting,
-                                  &current) != ERROR_SUCCESS) {
-            okay = false;
+    for (size_t index = _power_settings.size(); index > 0; --index)
+    {
+        const PowerSettingState& entry = _power_settings[index - 1];
+        if (tweak != TWEAK_COUNT && POWER_KIND_TWEAK[entry.kind] != tweak)
+        {
             continue;
         }
-        if (current == item->original)
-            continue;
-        if ((item->compare_and_swap && current != item->applied) ||
-            PowerWriteACValueIndex(nullptr, &item->scheme, subgroup, setting,
-                                   item->original) != ERROR_SUCCESS) {
-            okay = false;
-            continue;
+        if (restore_power_setting(entry))
+        {
+            _power_settings.erase(_power_settings.begin() +
+                                  static_cast<std::ptrdiff_t>(index - 1));
         }
-        GUID* active = nullptr;
-        if (PowerGetActiveScheme(nullptr, &active) != ERROR_SUCCESS || !active) {
+        else
+        {
             okay = false;
-            continue;
         }
-        const bool scheme_active = IsEqualGUID(*active, item->scheme);
-        LocalFree(active);
-        DWORD verified = 0;
-        if ((scheme_active &&
-             PowerSetActiveScheme(nullptr, &item->scheme) != ERROR_SUCCESS) ||
-            PowerReadACValueIndex(nullptr, &item->scheme, subgroup, setting,
-                                  &verified) != ERROR_SUCCESS ||
-            verified != item->original)
-            okay = false;
     }
-    _power_settings.clear();
     return okay;
+}
+
+void Optimizer::apply_power_tweak(size_t tweak)
+{
+    if (!enabled(tweak))
+    {
+        return;
+    }
+    switch (tweak)
+    {
+    case 23:
+        set_ac_power_setting(0, _cpu_epp_percent, 23, "AC CPU performance preference");
+        break;
+    case 24:
+        set_ac_power_setting(1, 0, 24, "AC PCIe link power saving off");
+        break;
+    case 25:
+        set_ac_power_setting(2, 2, 25, "AC CPU boost: Aggressive");
+        break;
+    case 37:
+        set_ac_power_setting(3, _core_parking_percent, 37, "Core parking minimum");
+        set_ac_power_setting(4, _core_parking_percent, 37, "Core parking efficiency class");
+        break;
+    case 38:
+        set_ac_power_setting(5, 0, 38, "AC Wi-Fi performance");
+        break;
+    case 39:
+        set_ac_power_setting(6, 0, 39, "USB selective suspend off");
+        break;
+    case 44:
+        set_ac_power_setting(7, _cpu_minimum_percent, 44, "AC CPU minimum");
+        break;
+    case 71:
+        set_ac_power_setting(8, 0, 71, "AC AHCI link power saving off");
+        break;
+    case 72:
+        set_ac_power_setting(9, 0, 72, "AC NVMe transition latency: 0 ms");
+        set_ac_power_setting(10, 0, 72, "AC NVMe transition latency: 0 ms");
+        break;
+    case 73:
+        set_ac_power_setting(11, 0, 73, "AC disk idle timeout off");
+        break;
+    default:
+        break;
+    }
+}
+
+void Optimizer::apply_registry_tweak(size_t tweak)
+{
+    if (!enabled(tweak))
+    {
+        return;
+    }
+    constexpr const char* game_bar = "Software\\Microsoft\\GameBar";
+    constexpr const char* game_dvr =
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR";
+    constexpr const char* priority_control =
+        "SYSTEM\\CurrentControlSet\\Control\\PriorityControl";
+    constexpr const char* delivery =
+        "SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization";
+    DWORD type = 0;
+    std::vector<unsigned char> data;
+    DWORD current = 0;
+    const auto read_number = [&](const char* path, const char* name)
+    {
+        const bool found = read_registry_value(HKEY_LOCAL_MACHINE, path, name,
+                                               type, data) &&
+                           type == REG_DWORD && data.size() == sizeof(current);
+        if (found)
+        {
+            std::memcpy(&current, data.data(), sizeof(current));
+        }
+        return found;
+    };
+    switch (tweak)
+    {
+    case 2:
+        set_dword(HKEY_CURRENT_USER, "System\\GameConfigStore", "GameDVR_Enabled",
+                  0, 2, "Game DVR off");
+        break;
+    case 3:
+        set_dword(HKEY_CURRENT_USER, game_dvr, "AppCaptureEnabled", 0, 3,
+                  "Background capture off");
+        break;
+    case 4:
+        set_dword(HKEY_CURRENT_USER, game_bar, "ShowStartupPanel", 0, 4,
+                  "Game Bar popup off");
+        break;
+    case 5:
+        set_dword(HKEY_CURRENT_USER, game_bar, "AllowAutoGameMode", 1, 5,
+                  "Game Mode allowed");
+        set_dword(HKEY_CURRENT_USER, game_bar, "AutoGameModeEnabled", 1, 5,
+                  "Game Mode on");
+        break;
+    // MMCSS stays inside documented ranges. GPU Priority is documented as unused.
+    case 6:
+        set_dword(HKEY_LOCAL_MACHINE, MMCSS_PROFILE, "NetworkThrottlingIndex",
+                  0xFFFFFFFF, 6, "MMCSS network throttling off");
+        break;
+    case 7:
+        // Windows clamps values below 10, so only 10 and up can already be better.
+        if (read_number(MMCSS_PROFILE, "SystemResponsiveness") && current >= 10 &&
+            current <= _mmcss_reserve_percent)
+        {
+            set_status(7, TweakStatus::AlreadyConfigured);
+            break;
+        }
+        set_dword(HKEY_LOCAL_MACHINE, MMCSS_PROFILE, "SystemResponsiveness",
+                  _mmcss_reserve_percent, 7, "MMCSS system reserve");
+        break;
+    case 8:
+        set_dword(HKEY_LOCAL_MACHINE, MMCSS_GAMES, "Priority", 6, 8,
+                  "MMCSS game priority");
+        break;
+    case 9:
+        set_string(HKEY_LOCAL_MACHINE, MMCSS_GAMES, "Scheduling Category",
+                   "Medium", 9, "MMCSS game scheduling");
+        break;
+    case 10:
+        // The client default 2 already means short, variable, high boost.
+        if (read_number(priority_control, "Win32PrioritySeparation") && current == 2)
+        {
+            set_status(10, TweakStatus::AlreadyConfigured);
+            break;
+        }
+        set_dword(HKEY_LOCAL_MACHINE, priority_control, "Win32PrioritySeparation",
+                  0x26, 10, "Foreground CPU scheduling");
+        break;
+    case 15:
+        set_dword(HKEY_CURRENT_USER, game_bar, "UseNexusForGameBarEnabled", 0, 15,
+                  "Controller Game Bar shortcut off");
+        break;
+    case 16:
+        set_dword(HKEY_CURRENT_USER, game_dvr, "VKMToggleRecording", 0, 16,
+                  "Recording shortcut off");
+        break;
+    case 17:
+        set_dword(HKEY_CURRENT_USER, game_dvr, "VKMSaveHistoricalVideo", 0, 17,
+                  "Replay shortcut off");
+        break;
+    case 18:
+        set_dword(HKEY_CURRENT_USER, game_dvr, "VKMToggleGameBar", 0, 18,
+                  "Game Bar shortcut off");
+        break;
+    case 70:
+        set_dword(HKEY_CURRENT_USER,
+                  "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                  "EnableTransparency", 0, 70, "Session transparency off");
+        break;
+    case 76:
+        set_directx_token("DirectXUserGlobalSettings", "SwapEffectUpgradeEnable",
+                          "1", 76, "Windowed games: flip model");
+        break;
+    case 77:
+        // Any existing policy was chosen by the user or an administrator.
+        if (read_registry_value(HKEY_LOCAL_MACHINE, delivery, "DODownloadMode",
+                                type, data))
+        {
+            set_status(77, TweakStatus::AlreadyConfigured);
+            break;
+        }
+        set_dword(HKEY_LOCAL_MACHINE, delivery, "DODownloadMode", 0, 77,
+                  "Update sharing off");
+        break;
+    default:
+        break;
+    }
+    // DirectX reads this when a game starts.
+    if (tweak == 76 && _tweak_status[76] == TweakStatus::Configured &&
+        is_game_running_now())
+    {
+        _tweak_status[76] = TweakStatus::RestartRequired;
+    }
+}
+
+void Optimizer::apply_gpu_preference()
+{
+    if (!enabled(12) || _target_game_path.empty())
+    {
+        return;
+    }
+    // Read by Windows when the game starts, so a running game keeps its GPU.
+    set_directx_token(_target_game_path, "GpuPreference", "2", 12,
+                      "High-performance GPU preference");
+    if (_tweak_status[12] == TweakStatus::Configured && is_game_running_now())
+    {
+        _tweak_status[12] = TweakStatus::RestartRequired;
+    }
 }
 
 bool Optimizer::begin_session_power_plan()
@@ -2378,81 +3108,6 @@ void Optimizer::optimize_accessibility_hotkeys()
         _applied.push_back("Accessibility hotkeys off");
 }
 
-bool Optimizer::restore_accessibility_hotkeys()
-{
-    AccessibilityState& state = _accessibility_state;
-    bool okay = true;
-    if (state.toggle_touched) {
-        TOGGLEKEYS current{};
-        current.cbSize = sizeof(TOGGLEKEYS);
-        if (!SystemParametersInfoW(SPI_GETTOGGLEKEYS, sizeof(TOGGLEKEYS),
-                                   &current, 0))
-            okay = false;
-        else if (current.dwFlags != state.toggle.dwFlags) {
-            TOGGLEKEYS verified{};
-            verified.cbSize = sizeof(TOGGLEKEYS);
-            if (current.dwFlags != state.toggle_applied_flags ||
-                !SystemParametersInfoW(SPI_SETTOGGLEKEYS, sizeof(TOGGLEKEYS),
-                                       &state.toggle, 0) ||
-                !SystemParametersInfoW(SPI_GETTOGGLEKEYS, sizeof(TOGGLEKEYS),
-                                       &verified, 0) ||
-                verified.dwFlags != state.toggle.dwFlags)
-                okay = false;
-        }
-    }
-    if (state.sticky_touched) {
-        STICKYKEYS current{};
-        current.cbSize = sizeof(STICKYKEYS);
-        if (!SystemParametersInfoW(SPI_GETSTICKYKEYS, sizeof(STICKYKEYS),
-                                   &current, 0))
-            okay = false;
-        else if (current.dwFlags != state.sticky.dwFlags) {
-            STICKYKEYS verified{};
-            verified.cbSize = sizeof(STICKYKEYS);
-            if (current.dwFlags != state.sticky_applied_flags ||
-                !SystemParametersInfoW(SPI_SETSTICKYKEYS, sizeof(STICKYKEYS),
-                                       &state.sticky, 0) ||
-                !SystemParametersInfoW(SPI_GETSTICKYKEYS, sizeof(STICKYKEYS),
-                                       &verified, 0) ||
-                verified.dwFlags != state.sticky.dwFlags)
-                okay = false;
-        }
-    }
-    if (state.filter_touched) {
-        FILTERKEYS current{};
-        current.cbSize = sizeof(FILTERKEYS);
-        if (!SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(FILTERKEYS),
-                                   &current, 0))
-            okay = false;
-        else if (current.dwFlags != state.filter.dwFlags ||
-                 current.iWaitMSec != state.filter.iWaitMSec ||
-                 current.iDelayMSec != state.filter.iDelayMSec ||
-                 current.iRepeatMSec != state.filter.iRepeatMSec ||
-                 current.iBounceMSec != state.filter.iBounceMSec) {
-            FILTERKEYS verified{};
-            verified.cbSize = sizeof(FILTERKEYS);
-            if (current.dwFlags != state.filter_applied_flags ||
-                current.iWaitMSec != state.filter.iWaitMSec ||
-                current.iDelayMSec != state.filter.iDelayMSec ||
-                current.iRepeatMSec != state.filter.iRepeatMSec ||
-                current.iBounceMSec != state.filter.iBounceMSec ||
-                !SystemParametersInfoW(SPI_SETFILTERKEYS, sizeof(FILTERKEYS),
-                                       &state.filter, 0) ||
-                !SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(FILTERKEYS),
-                                       &verified, 0) ||
-                verified.dwFlags != state.filter.dwFlags ||
-                verified.iWaitMSec != state.filter.iWaitMSec ||
-                verified.iDelayMSec != state.filter.iDelayMSec ||
-                verified.iRepeatMSec != state.filter.iRepeatMSec ||
-                verified.iBounceMSec != state.filter.iBounceMSec)
-                okay = false;
-        }
-    }
-    if (okay)
-        state = {};
-    return okay;
-}
-
 namespace {
 bool same_filter(const FILTERKEYS& left, const FILTERKEYS& right)
 {
@@ -2462,6 +3117,44 @@ bool same_filter(const FILTERKEYS& left, const FILTERKEYS& right)
            left.iRepeatMSec == right.iRepeatMSec &&
            left.iBounceMSec == right.iBounceMSec;
 }
+}
+
+bool Optimizer::restore_accessibility_hotkeys()
+{
+    AccessibilityState& state = _accessibility_state;
+    if (state.toggle_touched)
+    {
+        TOGGLEKEYS current{};
+        current.cbSize = sizeof(current);
+        state.toggle_touched =
+            !SystemParametersInfoW(SPI_GETTOGGLEKEYS, sizeof(current), &current, 0) ||
+            (current.dwFlags == state.toggle_applied_flags &&
+             !SystemParametersInfoW(SPI_SETTOGGLEKEYS, sizeof(state.toggle),
+                                    &state.toggle, 0));
+    }
+    if (state.sticky_touched)
+    {
+        STICKYKEYS current{};
+        current.cbSize = sizeof(current);
+        state.sticky_touched =
+            !SystemParametersInfoW(SPI_GETSTICKYKEYS, sizeof(current), &current, 0) ||
+            (current.dwFlags == state.sticky_applied_flags &&
+             !SystemParametersInfoW(SPI_SETSTICKYKEYS, sizeof(state.sticky),
+                                    &state.sticky, 0));
+    }
+    if (state.filter_touched)
+    {
+        FILTERKEYS applied = state.filter;
+        applied.dwFlags = state.filter_applied_flags;
+        FILTERKEYS current{};
+        current.cbSize = sizeof(current);
+        state.filter_touched =
+            !SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(current), &current, 0) ||
+            (same_filter(current, applied) &&
+             !SystemParametersInfoW(SPI_SETFILTERKEYS, sizeof(state.filter),
+                                    &state.filter, 0));
+    }
+    return !state.toggle_touched && !state.sticky_touched && !state.filter_touched;
 }
 
 void Optimizer::optimize_input_tuning()
@@ -2476,7 +3169,7 @@ void Optimizer::optimize_input_tuning()
             FILTERKEYS desired = original;
             desired.dwFlags = (original.dwFlags | FKF_FILTERKEYSON) &
                               ~(FKF_HOTKEYACTIVE | FKF_CONFIRMHOTKEY);
-            desired.iWaitMSec = 1;
+            desired.iWaitMSec = 0;
             desired.iDelayMSec = 100;
             desired.iRepeatMSec = _filter_repeat_ms;
             desired.iBounceMSec = 0;
@@ -2561,317 +3254,103 @@ void Optimizer::optimize_input_tuning()
 bool Optimizer::restore_input_tuning()
 {
     InputTuningState& state = _input_tuning_state;
-    bool okay = true;
-    if (state.speed_touched) {
+    if (state.speed_touched)
+    {
         UINT current = 0;
-        if (!SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &current, 0))
-            okay = false;
-        else if (current != state.speed) {
-            UINT verified = 0;
-            if (current != state.speed_applied ||
-                !SystemParametersInfoW(SPI_SETKEYBOARDSPEED, state.speed,
-                                       nullptr, 0) ||
-                !SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &verified, 0) ||
-                verified != state.speed)
-                okay = false;
-        }
+        state.speed_touched =
+            !SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &current, 0) ||
+            (current == state.speed_applied &&
+             !SystemParametersInfoW(SPI_SETKEYBOARDSPEED, state.speed, nullptr, 0));
     }
-    if (state.delay_touched) {
+    if (state.delay_touched)
+    {
         UINT current = 0;
-        if (!SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &current, 0))
-            okay = false;
-        else if (current != state.delay) {
-            UINT verified = 0;
-            if (current != state.delay_applied ||
-                !SystemParametersInfoW(SPI_SETKEYBOARDDELAY, state.delay,
-                                       nullptr, 0) ||
-                !SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &verified, 0) ||
-                verified != state.delay)
-                okay = false;
-        }
+        state.delay_touched =
+            !SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &current, 0) ||
+            (current == state.delay_applied &&
+             !SystemParametersInfoW(SPI_SETKEYBOARDDELAY, state.delay, nullptr, 0));
     }
-    if (state.filter_touched) {
+    if (state.filter_touched)
+    {
         FILTERKEYS current{};
         current.cbSize = sizeof(current);
-        if (!SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(current),
-                                   &current, 0))
-            okay = false;
-        else if (!same_filter(current, state.filter)) {
-            FILTERKEYS verified{};
-            verified.cbSize = sizeof(verified);
-            if (!same_filter(current, state.filter_applied) ||
-                !SystemParametersInfoW(SPI_SETFILTERKEYS, sizeof(state.filter),
-                                       &state.filter, 0) ||
-                !SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(verified),
-                                       &verified, 0) ||
-                !same_filter(verified, state.filter))
-                okay = false;
-        }
+        state.filter_touched =
+            !SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(current), &current, 0) ||
+            (same_filter(current, state.filter_applied) &&
+             !SystemParametersInfoW(SPI_SETFILTERKEYS, sizeof(state.filter),
+                                    &state.filter, 0));
     }
-    if (okay) state = {};
-    return okay;
+    return !state.speed_touched && !state.delay_touched && !state.filter_touched;
 }
 
-namespace {
-using NtQueryInformationProcessFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-using NtSetInformationProcessFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
-using NtSetTimerResolutionFn = LONG (NTAPI*)(ULONG, BOOLEAN, PULONG);
-using NtQueryTimerResolutionFn = LONG (NTAPI*)(PULONG, PULONG, PULONG);
-constexpr ULONG PROCESS_IO_PRIORITY_CLASS = 33;
-
-NtQueryInformationProcessFn nt_query_process()
+// FilterKeys delays the acceptance of every key press. When it is on and the
+// user asked for it, turn it off for the session only.
+void Optimizer::optimize_filterkeys_delay()
 {
-    static NtQueryInformationProcessFn fn = [] {
-        FARPROC address = GetProcAddress(GetModuleHandleA("ntdll.dll"),
-                                         "NtQueryInformationProcess");
-        NtQueryInformationProcessFn value = nullptr;
-        static_assert(sizeof(value) == sizeof(address));
-        std::memcpy(&value, &address, sizeof(value));
-        return value;
-    }();
-    return fn;
-}
-
-NtSetInformationProcessFn nt_set_process()
-{
-    static NtSetInformationProcessFn fn = [] {
-        FARPROC address = GetProcAddress(GetModuleHandleA("ntdll.dll"),
-                                         "NtSetInformationProcess");
-        NtSetInformationProcessFn value = nullptr;
-        static_assert(sizeof(value) == sizeof(address));
-        std::memcpy(&value, &address, sizeof(value));
-        return value;
-    }();
-    return fn;
-}
-
-bool query_io_priority(HANDLE process, ULONG& value)
-{
-    auto query = nt_query_process();
-    return query && query(process, PROCESS_IO_PRIORITY_CLASS, &value,
-                          sizeof(value), nullptr) >= 0;
-}
-
-bool set_io_priority(HANDLE process, ULONG value)
-{
-    auto set = nt_set_process();
-    return set && set(process, PROCESS_IO_PRIORITY_CLASS, &value,
-                      sizeof(value)) >= 0;
-}
-
-bool process_identity(HANDLE process, ULONGLONG& created_at)
-{
-    FILETIME created{}, exited{}, kernel{}, user{};
-    if (!GetProcessTimes(process, &created, &exited, &kernel, &user))
-        return false;
-    created_at = filetime_ticks(created);
-    return true;
-}
-
-bool process_has_visible_window(DWORD pid)
-{
-    struct Search { DWORD pid; bool found; } search{pid, false};
-    EnumWindows([](HWND window, LPARAM value) -> BOOL {
-        auto* item = reinterpret_cast<Search*>(value);
-        DWORD owner = 0;
-        GetWindowThreadProcessId(window, &owner);
-        if (owner == item->pid && IsWindowVisible(window) &&
-            !GetWindow(window, GW_OWNER)) {
-            item->found = true;
-            return FALSE;
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&search));
-    return search.found;
-}
-
-std::unordered_set<DWORD> active_audio_processes()
-{
-    std::unordered_set<DWORD> result;
-    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IMMDeviceEnumerator* devices = nullptr;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
-        CLSCTX_INPROC_SERVER, __uuidof(IMMDeviceEnumerator),
-        reinterpret_cast<void**>(&devices))) || !devices) {
-        if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
-        return result;
+    if (!enabled(75))
+    {
+        return;
     }
-
-    IMMDeviceCollection* endpoints = nullptr;
-    if (SUCCEEDED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
-                                               &endpoints)) && endpoints) {
-        UINT endpoint_count = 0;
-        endpoints->GetCount(&endpoint_count);
-        for (UINT endpoint_index = 0; endpoint_index < endpoint_count;
-             ++endpoint_index) {
-            IMMDevice* endpoint = nullptr;
-            if (FAILED(endpoints->Item(endpoint_index, &endpoint)) || !endpoint)
-                continue;
-            IAudioSessionManager2* manager = nullptr;
-            if (SUCCEEDED(endpoint->Activate(__uuidof(IAudioSessionManager2),
-                CLSCTX_INPROC_SERVER, nullptr,
-                reinterpret_cast<void**>(&manager))) && manager) {
-                IAudioSessionEnumerator* sessions = nullptr;
-                if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) && sessions) {
-                    int session_count = 0;
-                    sessions->GetCount(&session_count);
-                    for (int session_index = 0; session_index < session_count;
-                         ++session_index) {
-                        IAudioSessionControl* control = nullptr;
-                        if (FAILED(sessions->GetSession(session_index, &control)) ||
-                            !control) continue;
-                        AudioSessionState state = AudioSessionStateInactive;
-                        IAudioSessionControl2* control2 = nullptr;
-                        if (SUCCEEDED(control->GetState(&state)) &&
-                            state == AudioSessionStateActive &&
-                            SUCCEEDED(control->QueryInterface(
-                                __uuidof(IAudioSessionControl2),
-                                reinterpret_cast<void**>(&control2))) && control2) {
-                            DWORD pid = 0;
-                            if (SUCCEEDED(control2->GetProcessId(&pid)) && pid)
-                                result.insert(pid);
-                        }
-                        if (control2) control2->Release();
-                        control->Release();
-                    }
-                    sessions->Release();
-                }
-                manager->Release();
-            }
-            endpoint->Release();
-        }
-        endpoints->Release();
+    if (enabled(41))
+    {
+        set_status(75, TweakStatus::Skipped);
+        return;
     }
-    devices->Release();
-    if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
-    return result;
-}
-
-bool name_in(const char* name, const std::vector<const char*>& names)
-{
-    for (const char* candidate : names)
-        if (_stricmp(name, candidate) == 0) return true;
-    return false;
-}
-
-std::vector<ULONG> cpu_sets_by_efficiency(HANDLE process, bool performance)
-{
-    ULONG bytes = 0;
-    GetSystemCpuSetInformation(nullptr, 0, &bytes, process, 0);
-    if (!bytes) return {};
-    std::vector<unsigned char> data(bytes);
-    if (!GetSystemCpuSetInformation(
-        reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(data.data()), bytes,
-        &bytes, process, 0)) return {};
-    BYTE minimum = 255, maximum = 0;
-    for (ULONG offset = 0; offset < bytes;) {
-        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(
-            data.data() + offset);
-        if (!info->Size) break;
-        if (info->Type == CpuSetInformation) {
-            minimum = (std::min)(minimum, info->CpuSet.EfficiencyClass);
-            maximum = (std::max)(maximum, info->CpuSet.EfficiencyClass);
-        }
-        offset += info->Size;
+    FILTERKEYS original{};
+    original.cbSize = sizeof(original);
+    if (!SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(original), &original, 0))
+    {
+        set_status(75, TweakStatus::Failed);
+        return;
     }
-    if (minimum == maximum) return {};
-    const BYTE selected = performance ? maximum : minimum;
-    std::vector<ULONG> result;
-    for (ULONG offset = 0; offset < bytes;) {
-        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(
-            data.data() + offset);
-        if (!info->Size) break;
-        if (info->Type == CpuSetInformation &&
-            info->CpuSet.EfficiencyClass == selected &&
-            !info->CpuSet.Parked &&
-            (!info->CpuSet.Allocated || info->CpuSet.AllocatedToTargetProcess))
-            result.push_back(info->CpuSet.Id);
-        offset += info->Size;
+    if (!(original.dwFlags & FKF_FILTERKEYSON))
+    {
+        set_status(75, TweakStatus::AlreadyConfigured);
+        return;
     }
-    return result;
-}
-
-std::unordered_set<DWORD> running_maintenance_task_pids()
-{
-    static const GUID task_scheduler_class = {0x0f87369f, 0xa4e5, 0x4cfc,
-        {0xbd,0x3e,0x73,0xe6,0x15,0x45,0x72,0xdd}};
-    static const GUID task_service_interface = {0x2faba4c7, 0x4da9, 0x4013,
-        {0x96,0x97,0x20,0xcc,0x3f,0xd4,0x0f,0x85}};
-    std::unordered_set<DWORD> result;
-    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    ITaskService* service = nullptr;
-    if (FAILED(CoCreateInstance(task_scheduler_class, nullptr,
-        CLSCTX_INPROC_SERVER, task_service_interface,
-        reinterpret_cast<void**>(&service))) || !service) {
-        if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
-        return result;
+    FILTERKEYS desired = original;
+    desired.dwFlags &= ~FKF_FILTERKEYSON;
+    _input_tuning_state.filter = original;
+    _input_tuning_state.filter_applied = desired;
+    _input_tuning_state.filter_touched = true;
+    if (!save_journal())
+    {
+        _input_tuning_state.filter_touched = false;
+        set_status(75, TweakStatus::Failed);
+        return;
     }
-    VARIANT empty{};
-    VariantInit(&empty);
-    if (SUCCEEDED(service->Connect(empty, empty, empty, empty))) {
-        IRunningTaskCollection* tasks = nullptr;
-        if (SUCCEEDED(service->GetRunningTasks(TASK_ENUM_HIDDEN, &tasks)) && tasks) {
-            LONG count = 0;
-            tasks->get_Count(&count);
-            for (LONG index = 1; index <= count; ++index) {
-                VARIANT item{};
-                VariantInit(&item);
-                item.vt = VT_I4;
-                item.lVal = index;
-                IRunningTask* task = nullptr;
-                if (SUCCEEDED(tasks->get_Item(item, &task)) && task) {
-                    BSTR path = nullptr;
-                    DWORD pid = 0;
-                    if (SUCCEEDED(task->get_Path(&path)) && path &&
-                        SUCCEEDED(task->get_EnginePID(&pid)) && pid) {
-                        std::wstring lower(path, SysStringLen(path));
-                        std::transform(lower.begin(), lower.end(), lower.begin(),
-                            [](wchar_t value) { return static_cast<wchar_t>(towlower(value)); });
-                        const bool safe_maintenance =
-                            lower.find(L"\\updateorchestrator\\") != std::wstring::npos ||
-                            lower.find(L"\\windowsupdate\\") != std::wstring::npos ||
-                            lower.find(L"\\diskcleanup\\") != std::wstring::npos ||
-                            lower.find(L"\\application experience\\") != std::wstring::npos;
-                        const bool security =
-                            lower.find(L"\\windows defender\\") != std::wstring::npos ||
-                            lower.find(L"\\security\\") != std::wstring::npos;
-                        if (safe_maintenance && !security) result.insert(pid);
-                    }
-                    if (path) SysFreeString(path);
-                    task->Release();
-                }
-                VariantClear(&item);
-            }
-            tasks->Release();
-        }
-    }
-    service->Release();
-    if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
-    return result;
-}
-
-bool wait_service_state(SC_HANDLE service, DWORD desired, DWORD timeout_ms)
-{
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    do {
-        SERVICE_STATUS_PROCESS status{};
-        DWORD needed = 0;
-        if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
-                                  reinterpret_cast<BYTE*>(&status), sizeof(status),
-                                  &needed))
-            return false;
-        if (status.dwCurrentState == desired)
-            return true;
-        Sleep(50);
-    } while (GetTickCount64() < deadline);
-    return false;
-}
+    FILTERKEYS verified{};
+    verified.cbSize = sizeof(verified);
+    const bool okay =
+        SystemParametersInfoW(SPI_SETFILTERKEYS, sizeof(desired), &desired, 0) &&
+        SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(verified), &verified, 0) &&
+        same_filter(verified, desired);
+    record(okay, 75, "FilterKeys delay off");
 }
 
 void Optimizer::request_timer_resolution()
 {
-    if (!enabled(57))
+    if (!enabled(57) || _timer_resolution_active)
+    {
         return;
+    }
+    // Since Windows 10 2004 a request only affects the process that makes it,
+    // unless this opt-in is set. Without it the game would not benefit.
+    DWORD type = 0;
+    std::vector<unsigned char> data;
+    DWORD global = 0;
+    if (read_registry_value(HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel",
+            "GlobalTimerResolutionRequests", type, data) &&
+        type == REG_DWORD && data.size() == sizeof(global))
+    {
+        std::memcpy(&global, data.data(), sizeof(global));
+    }
+    if (global != 1)
+    {
+        set_status(57, TweakStatus::Skipped);
+        return;
+    }
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     FARPROC address = GetProcAddress(ntdll, "NtSetTimerResolution");
     FARPROC query_address = GetProcAddress(ntdll, "NtQueryTimerResolution");
@@ -2892,8 +3371,9 @@ void Optimizer::request_timer_resolution()
         set(_timer_resolution_requested_100ns, TRUE, &actual) >= 0;
     _timer_resolution_actual_100ns = _timer_resolution_active ? actual : 0;
     set_status(57, _timer_resolution_active ? TweakStatus::Applied :
-                                             TweakStatus::Unsupported);
-    if (_timer_resolution_active) {
+                                              TweakStatus::Unsupported);
+    if (_timer_resolution_active)
+    {
         std::ostringstream label;
         label << std::fixed << std::setprecision(3)
               << "System timer resolution: "
@@ -2922,939 +3402,416 @@ void Optimizer::release_timer_resolution()
 bool Optimizer::pause_service(const char* name, size_t tweak)
 {
     SC_HANDLE manager = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!manager) {
-        set_status(tweak, GetLastError() == ERROR_ACCESS_DENIED ?
-                   TweakStatus::AccessDenied : TweakStatus::Failed);
-        return false;
-    }
-    SC_HANDLE service = OpenServiceA(manager, name, SERVICE_QUERY_STATUS |
-                                     SERVICE_PAUSE_CONTINUE | SERVICE_STOP |
-                                     SERVICE_START);
-    if (!service) {
+    SC_HANDLE service = manager ? OpenServiceA(manager, name,
+        SERVICE_QUERY_STATUS | SERVICE_PAUSE_CONTINUE | SERVICE_STOP |
+        SERVICE_START) : nullptr;
+    if (!service)
+    {
         const DWORD error = GetLastError();
-        CloseServiceHandle(manager);
+        if (manager)
+        {
+            CloseServiceHandle(manager);
+        }
         set_status(tweak, error == ERROR_SERVICE_DOES_NOT_EXIST ?
                    TweakStatus::Unsupported : error == ERROR_ACCESS_DENIED ?
                    TweakStatus::AccessDenied : TweakStatus::Failed);
         return false;
     }
+    const auto close = [&]()
+    {
+        CloseServiceHandle(service);
+        CloseServiceHandle(manager);
+    };
     SERVICE_STATUS_PROCESS status{};
-    DWORD needed = 0;
-    if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
-                              reinterpret_cast<BYTE*>(&status), sizeof(status),
-                              &needed)) {
-        CloseServiceHandle(service); CloseServiceHandle(manager);
+    if (!query_service(service, status))
+    {
+        close();
         set_status(tweak, TweakStatus::Failed);
         return false;
     }
-    if (status.dwCurrentState == SERVICE_STOPPED ||
-        status.dwCurrentState == SERVICE_PAUSED) {
-        CloseServiceHandle(service); CloseServiceHandle(manager);
-        set_status(tweak, TweakStatus::AlreadyConfigured);
-        return true;
-    }
-    ServiceState saved{name, status.dwCurrentState, SERVICE_STOPPED, true};
-    _service_states.push_back(saved);
-    if (!save_journal()) {
-        _service_states.pop_back();
-        CloseServiceHandle(service); CloseServiceHandle(manager);
-        set_status(tweak, TweakStatus::Failed);
+    if (status.dwCurrentState != SERVICE_RUNNING)
+    {
+        close();
+        set_status(tweak, status.dwCurrentState == SERVICE_STOPPED ||
+                          status.dwCurrentState == SERVICE_PAUSED ?
+                   TweakStatus::AlreadyConfigured : TweakStatus::Skipped);
         return false;
     }
-    SERVICE_STATUS result{};
-    DWORD target = SERVICE_STOPPED;
+    struct Step
+    {
+        DWORD accepted;
+        DWORD control;
+        DWORD target;
+        DWORD timeout;
+    };
+    const Step steps[] = {
+        {SERVICE_ACCEPT_PAUSE_CONTINUE, SERVICE_CONTROL_PAUSE, SERVICE_PAUSED, 5000},
+        {SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_STOPPED, 10000}
+    };
     bool changed = false;
-    if ((status.dwControlsAccepted & SERVICE_ACCEPT_PAUSE_CONTINUE) &&
-        ControlService(service, SERVICE_CONTROL_PAUSE, &result)) {
-        target = SERVICE_PAUSED;
-        changed = wait_service_state(service, target, 5000);
-    } else if ((status.dwControlsAccepted & SERVICE_ACCEPT_STOP) &&
-               ControlService(service, SERVICE_CONTROL_STOP, &result)) {
-        target = SERVICE_STOPPED;
-        changed = wait_service_state(service, target, 10000);
+    bool sent = false;
+    for (const Step& step : steps)
+    {
+        if (!(status.dwControlsAccepted & step.accepted))
+        {
+            continue;
+        }
+        // Log the state we are about to cause before causing it.
+        _service_states.push_back({name, SERVICE_RUNNING, step.target, true});
+        SERVICE_STATUS result{};
+        if (save_journal() && ControlService(service, step.control, &result))
+        {
+            sent = true;
+            changed = wait_service_state(service, step.target, step.timeout);
+            break;
+        }
+        _service_states.pop_back();
     }
-    _service_states.back().applied_state = target;
-    save_journal();
-    CloseServiceHandle(service); CloseServiceHandle(manager);
+    if (!sent)
+    {
+        save_journal();
+    }
+    close();
     set_status(tweak, changed ? TweakStatus::Applied : TweakStatus::Failed);
     if (changed)
+    {
         _applied.push_back(std::string("Paused service: ") + name);
+    }
     return changed;
 }
 
-void Optimizer::optimize_advanced_session()
+// Returns true when nothing is left to undo.
+bool Optimizer::restore_service(const ServiceState& entry)
 {
-    request_timer_resolution();
-    if (enabled(58))
-        pause_service("WSearch", 58);
-    if (enabled(59)) {
-        const bool bits = pause_service("BITS", 59);
-        const bool delivery = pause_service("DoSvc", 59);
-        if (bits || delivery)
-            set_status(59, TweakStatus::Applied);
+    if (!entry.touched || entry.original_state != SERVICE_RUNNING)
+    {
+        return true;
     }
-}
-
-void Optimizer::tune_advanced_game_process(HANDLE process, DWORD pid)
-{
-    if (!process || (!enabled(54) && !enabled(55)))
-        return;
-    AdvancedProcessState state{};
-    state.pid = pid;
-    if (!process_identity(process, state.created_at)) {
-        if (enabled(54)) set_status(54, TweakStatus::Failed);
-        if (enabled(55)) set_status(55, TweakStatus::Failed);
-        return;
+    SC_HANDLE manager = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
+    SC_HANDLE service = manager ? OpenServiceA(manager, entry.name.c_str(),
+        SERVICE_QUERY_STATUS | SERVICE_PAUSE_CONTINUE | SERVICE_START) : nullptr;
+    if (!service)
+    {
+        const bool missing = manager &&
+            GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
+        if (manager)
+        {
+            CloseServiceHandle(manager);
+        }
+        return missing;
     }
-    if (enabled(54)) {
-        ULONG count = 0;
-        GetProcessDefaultCpuSets(process, nullptr, 0, &count);
-        state.cpu_sets.resize(count);
-        if (count && !GetProcessDefaultCpuSets(process, state.cpu_sets.data(),
-                                               count, &count)) {
-            state.cpu_sets.clear();
-            set_status(54, TweakStatus::Failed);
-        } else {
-            const std::vector<ULONG> performance =
-                cpu_sets_by_efficiency(process, true);
-            if (performance.empty()) {
-                set_status(54, TweakStatus::Unsupported);
-            } else {
-                state.cpu_sets_touched = true;
-                state.applied_cpu_sets = performance;
-                _advanced_processes.push_back(state);
-                if (!save_journal()) {
-                    _advanced_processes.pop_back();
-                    state.cpu_sets_touched = false;
-                    set_status(54, TweakStatus::Failed);
-                } else {
-                    const bool written = SetProcessDefaultCpuSets(
-                        process, performance.data(),
-                        static_cast<ULONG>(performance.size())) != FALSE;
-                    ULONG verified_count = 0;
-                    GetProcessDefaultCpuSets(process, nullptr, 0, &verified_count);
-                    std::vector<ULONG> verified(verified_count);
-                    const bool applied = written &&
-                        (!verified_count || GetProcessDefaultCpuSets(
-                            process, verified.data(), verified_count,
-                            &verified_count)) && verified == performance;
-                    set_status(54, applied ? TweakStatus::Applied : TweakStatus::Failed);
-                    if (!written) {
-                        _advanced_processes.pop_back(); save_journal();
-                        state.cpu_sets_touched = false;
-                    }
-                }
-            }
+    SERVICE_STATUS_PROCESS status{};
+    bool okay = query_service(service, status);
+    if (okay && (status.dwCurrentState == SERVICE_STOP_PENDING ||
+                 status.dwCurrentState == SERVICE_PAUSE_PENDING))
+    {
+        okay = wait_service_state(service, entry.applied_state, 10000) &&
+               query_service(service, status);
+    }
+    if (okay && status.dwCurrentState == entry.applied_state)
+    {
+        SERVICE_STATUS ignored{};
+        if (entry.applied_state == SERVICE_PAUSED)
+        {
+            okay = ControlService(service, SERVICE_CONTROL_CONTINUE, &ignored) &&
+                   wait_service_state(service, SERVICE_RUNNING, 5000);
+        }
+        else if (StartServiceA(service, 0, nullptr))
+        {
+            okay = wait_service_state(service, SERVICE_RUNNING, 10000);
+        }
+        else
+        {
+            // Disabled meanwhile is the user's decision.
+            const DWORD error = GetLastError();
+            okay = error == ERROR_SERVICE_ALREADY_RUNNING ||
+                   error == ERROR_SERVICE_DISABLED;
         }
     }
-    if (enabled(55)) {
-        ULONG original = 0;
-        if (!query_io_priority(process, original)) {
-            set_status(55, TweakStatus::Unsupported);
-        } else if (original >= 3) {
-            set_status(55, TweakStatus::AlreadyConfigured);
-        } else {
-            auto found = std::find_if(_advanced_processes.begin(),
-                _advanced_processes.end(), [pid](const AdvancedProcessState& item) {
-                    return item.pid == pid;
-                });
-            if (found == _advanced_processes.end()) {
-                state.io_priority = original;
-                state.applied_io_priority = 3;
-                state.io_touched = true;
-                _advanced_processes.push_back(state);
-                found = std::prev(_advanced_processes.end());
-            } else {
-                found->io_priority = original;
-                found->applied_io_priority = 3;
-                found->io_touched = true;
-            }
-            if (!save_journal() || !set_io_priority(process, 3)) {
-                set_status(55, TweakStatus::Failed);
-            } else {
-                set_status(55, TweakStatus::Applied);
-                _applied.push_back("High game I/O priority");
-            }
-        }
-    }
-}
-
-void Optimizer::tune_background_io()
-{
-    if (!enabled(56))
-        return;
-    static const char* names[] = {
-        "OneDrive.exe", "Dropbox.exe", "GoogleDriveFS.exe", "iCloudDrive.exe",
-        "SearchIndexer.exe", "SearchProtocolHost.exe", "SearchFilterHost.exe",
-        "CCXProcess.exe", "Creative Cloud.exe", "AdobeUpdateService.exe",
-        "MicrosoftEdgeUpdate.exe", "GoogleUpdater.exe", "GoogleUpdate.exe"
-    };
-    bool found_any = false, changed_any = false;
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        set_status(56, TweakStatus::Failed); return;
-    }
-    PROCESSENTRY32 entry{}; entry.dwSize = sizeof(entry);
-    if (Process32First(snapshot, &entry)) do {
-        bool match = false;
-        for (const char* name : names)
-            if (_stricmp(name, entry.szExeFile) == 0) { match = true; break; }
-        if (!match) continue;
-        found_any = true;
-        if (std::any_of(_advanced_processes.begin(), _advanced_processes.end(),
-            [&](const AdvancedProcessState& item) {
-                return item.pid == entry.th32ProcessID && item.io_touched;
-            })) continue;
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                                     PROCESS_SET_INFORMATION, FALSE,
-                                     entry.th32ProcessID);
-        if (!process) continue;
-        ULONG original = 0;
-        AdvancedProcessState state{};
-        state.pid = entry.th32ProcessID;
-        if (process_identity(process, state.created_at) &&
-            query_io_priority(process, original) && original > 0) {
-            state.io_priority = original;
-            state.applied_io_priority = 0;
-            state.io_touched = true;
-            _advanced_processes.push_back(state);
-            if (save_journal() && set_io_priority(process, 0))
-                changed_any = true;
-            else {
-                _advanced_processes.pop_back(); save_journal();
-            }
-        }
-        CloseHandle(process);
-    } while (Process32Next(snapshot, &entry));
-    CloseHandle(snapshot);
-    set_status(56, changed_any ? TweakStatus::Applied :
-                   found_any ? TweakStatus::Skipped : TweakStatus::Skipped);
-    if (changed_any) _applied.push_back("Low background I/O priority");
-}
-
-void Optimizer::restore_adaptive_process(DWORD pid, ULONGLONG created_at)
-{
-    for (auto item = _background_state.begin(); item != _background_state.end();) {
-        if (!item->adaptive || item->pid != pid || item->created_at != created_at) {
-            ++item; continue;
-        }
-        HANDLE process = item->process;
-        bool close_local = false;
-        if (!process) {
-            process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                                  PROCESS_SET_INFORMATION, FALSE, pid);
-            close_local = process != nullptr;
-        }
-        bool okay = process != nullptr;
-        DWORD exit_code = 0;
-        ULONGLONG identity = 0;
-        if (okay && (!process_identity(process, identity) ||
-                     identity != created_at ||
-                     !GetExitCodeProcess(process, &exit_code)))
-            okay = false;
-        if (okay && exit_code == STILL_ACTIVE) {
-            if (item->priority_touched) {
-                const DWORD current = GetPriorityClass(process);
-                okay = current && (current == item->priority_class ||
-                    (current == item->applied_priority_class &&
-                     SetPriorityClass(process, item->priority_class))) && okay;
-            }
-            if (item->throttling_touched) {
-                PROCESS_POWER_THROTTLING_STATE current{};
-                current.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-                okay = GetProcessInformation(process, ProcessPowerThrottling,
-                    &current, sizeof(current)) &&
-                    ((current.ControlMask == item->throttling.ControlMask &&
-                      current.StateMask == item->throttling.StateMask) ||
-                     (current.ControlMask == item->applied_throttling_control &&
-                      current.StateMask == item->applied_throttling_state &&
-                      SetProcessInformation(process, ProcessPowerThrottling,
-                          &item->throttling, sizeof(item->throttling)))) && okay;
-            }
-            if (item->memory_touched) {
-                MEMORY_PRIORITY_INFORMATION current{};
-                MEMORY_PRIORITY_INFORMATION original{};
-                original.MemoryPriority = item->memory_priority;
-                okay = GetProcessInformation(process, ProcessMemoryPriority,
-                    &current, sizeof(current)) &&
-                    (current.MemoryPriority == item->memory_priority ||
-                     (current.MemoryPriority == item->applied_memory_priority &&
-                      SetProcessInformation(process, ProcessMemoryPriority,
-                          &original, sizeof(original)))) && okay;
-            }
-        }
-        if (close_local && process) CloseHandle(process);
-        if (okay || (process && exit_code != STILL_ACTIVE)) {
-            if (item->process) CloseHandle(item->process);
-            item = _background_state.erase(item);
-        } else {
-            ++item;
-        }
-    }
-
-    for (auto item = _advanced_processes.begin(); item != _advanced_processes.end();) {
-        if (!item->adaptive || item->pid != pid || item->created_at != created_at) {
-            ++item; continue;
-        }
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                                     PROCESS_SET_INFORMATION, FALSE, pid);
-        bool okay = process != nullptr;
-        ULONGLONG identity = 0;
-        if (okay && (!process_identity(process, identity) || identity != created_at))
-            okay = false;
-        if (okay && item->io_touched) {
-            ULONG current = 0;
-            okay = query_io_priority(process, current) &&
-                (current == item->io_priority ||
-                 (current == item->applied_io_priority &&
-                  set_io_priority(process, item->io_priority))) && okay;
-        }
-        if (okay && item->cpu_sets_touched) {
-            ULONG count = 0;
-            GetProcessDefaultCpuSets(process, nullptr, 0, &count);
-            std::vector<ULONG> current(count);
-            okay = (!count || GetProcessDefaultCpuSets(
-                process, current.data(), count, &count)) &&
-                (current == item->cpu_sets ||
-                 (current == item->applied_cpu_sets &&
-                  SetProcessDefaultCpuSets(process,
-                    item->cpu_sets.empty() ? nullptr : item->cpu_sets.data(),
-                    static_cast<ULONG>(item->cpu_sets.size())))) && okay;
-        }
-        if (process) CloseHandle(process);
-        if (okay) item = _advanced_processes.erase(item);
-        else ++item;
-    }
-
-    const bool adaptive_background_left = std::any_of(
-        _background_state.begin(), _background_state.end(),
-        [](const BackgroundState& item) { return item.adaptive; });
-    const bool adaptive_advanced_left = std::any_of(
-        _advanced_processes.begin(), _advanced_processes.end(),
-        [](const AdvancedProcessState& item) { return item.adaptive; });
-    if (!adaptive_background_left && !adaptive_advanced_left) {
-        for (size_t index = 60; index <= 66; ++index) {
-            if (enabled(index) && _tweak_status[index] == TweakStatus::Applied)
-                _tweak_status[index] = TweakStatus::Skipped;
-        }
-    }
-    save_journal();
-}
-
-void Optimizer::run_adaptive_guards()
-{
-    bool requested = false;
-    for (size_t index = 60; index <= 67; ++index)
-        requested = requested || enabled(index);
-    if (!requested || !_game_process) return;
-
-    static const std::vector<const char*> browsers = {
-        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
-        "opera.exe", "vivaldi.exe"
-    };
-    static const std::vector<const char*> maintenance = {
-        "TiWorker.exe", "MoUsoCoreWorker.exe", "UsoClient.exe",
-        "CompatTelRunner.exe", "MicrosoftEdgeUpdate.exe",
-        "GoogleUpdater.exe", "GoogleUpdate.exe", "AdobeUpdateService.exe"
-    };
-    static const std::vector<const char*> gamebar = {
-        "GameBar.exe", "GameBarFTServer.exe", "GameBarPresenceWriter.exe",
-        "XboxGameBarWidgets.exe"
-    };
-    static const std::vector<const char*> helpers = {
-        "OneDrive.exe", "Dropbox.exe", "GoogleDriveFS.exe", "iCloudDrive.exe",
-        "SearchIndexer.exe", "SearchProtocolHost.exe", "SearchFilterHost.exe",
-        "Widgets.exe", "WidgetService.exe", "PhoneExperienceHost.exe",
-        "CCXProcess.exe", "Creative Cloud.exe"
-    };
-    static const std::vector<const char*> protected_names = {
-        "FortniteClient-Win64-Shipping.exe", "FortniteLauncher.exe",
-        "FortniteClient-Win64-Shipping_EAC_EOS.exe", "EasyAntiCheat.exe",
-        "EasyAntiCheat_EOS.exe", "EpicGamesLauncher.exe", "EpicWebHelper.exe",
-        "audiodg.exe", "dwm.exe", "explorer.exe", "csrss.exe", "lsass.exe",
-        "services.exe", "winlogon.exe", "MsMpEng.exe", "SecurityHealthService.exe",
-        "Discord.exe", "obs64.exe", "voicemod.exe", "lghub.exe"
-    };
-
-    const std::unordered_set<DWORD> maintenance_pids = enabled(65) ?
-        running_maintenance_task_pids() : std::unordered_set<DWORD>{};
-    const std::unordered_set<DWORD> audio_pids = active_audio_processes();
-    bool found_general = false;
-    bool found_browser = false;
-    bool found_maintenance = false;
-    bool found_gamebar = false;
-    bool found_hybrid_sets = false;
-    std::array<bool, 7> failed{};
-
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return;
-    PROCESSENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    if (Process32First(snapshot, &entry)) do {
-        if (entry.th32ProcessID <= 4 || entry.th32ProcessID == _game_pid ||
-            name_in(entry.szExeFile, protected_names)) continue;
-        const bool browser = name_in(entry.szExeFile, browsers);
-        const bool worker = name_in(entry.szExeFile, maintenance) ||
-                            maintenance_pids.count(entry.th32ProcessID) != 0;
-        const bool bar = name_in(entry.szExeFile, gamebar);
-        const bool helper = name_in(entry.szExeFile, helpers);
-        if (!browser && !worker && !bar && !helper) continue;
-        if (process_has_visible_window(entry.th32ProcessID)) continue;
-        if (audio_pids.count(entry.th32ProcessID)) continue;
-
-        found_general = true;
-        found_browser = found_browser || browser;
-        found_maintenance = found_maintenance || worker;
-        found_gamebar = found_gamebar || bar;
-
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                                     PROCESS_SET_INFORMATION,
-                                     FALSE, entry.th32ProcessID);
-        if (!process) {
-            if (enabled(60)) failed[0] = true;
-            if (enabled(61)) failed[1] = true;
-            if (enabled(62)) failed[2] = true;
-            if (enabled(63)) failed[3] = true;
-            if (enabled(64) && browser) failed[4] = true;
-            if (enabled(65) && worker) failed[5] = true;
-            if (enabled(66) && bar) failed[6] = true;
-            continue;
-        }
-        ULONGLONG created_at = 0;
-        if (!process_identity(process, created_at)) {
-            CloseHandle(process); continue;
-        }
-        const bool cpu_requested = enabled(60) ||
-            (enabled(64) && browser) || (enabled(65) && worker) ||
-            (enabled(66) && bar && enabled(2) && enabled(3));
-        const bool memory_requested = enabled(62);
-        const bool io_requested = enabled(61);
-        const bool sets_requested = enabled(63);
-        if (!cpu_requested && !memory_requested && !io_requested && !sets_requested) {
-            CloseHandle(process); continue;
-        }
-
-        const bool background_tracked = std::any_of(
-            _background_state.begin(), _background_state.end(),
-            [&](const BackgroundState& item) {
-                return item.pid == entry.th32ProcessID &&
-                       item.created_at == created_at;
-            });
-        if (!background_tracked && (cpu_requested || memory_requested)) {
-            BackgroundState state{};
-            state.process = process;
-            state.pid = entry.th32ProcessID;
-            state.created_at = created_at;
-            state.priority_class = GetPriorityClass(process);
-            state.throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-            state.throttling_known = GetProcessInformation(
-                process, ProcessPowerThrottling, &state.throttling,
-                sizeof(state.throttling)) != FALSE;
-            MEMORY_PRIORITY_INFORMATION original_memory{};
-            state.memory_known = GetProcessInformation(
-                process, ProcessMemoryPriority, &original_memory,
-                sizeof(original_memory)) != FALSE;
-            state.memory_priority = original_memory.MemoryPriority;
-            state.priority_touched = cpu_requested && state.priority_class &&
-                state.priority_class != BELOW_NORMAL_PRIORITY_CLASS &&
-                state.priority_class != IDLE_PRIORITY_CLASS;
-            state.throttling_touched = cpu_requested && state.throttling_known &&
-                (!(state.throttling.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) ||
-                 !(state.throttling.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED));
-            state.memory_touched = memory_requested && state.memory_known &&
-                                   state.memory_priority > MEMORY_PRIORITY_BELOW_NORMAL;
-            state.compare_and_swap = true;
-            state.applied_priority_class = BELOW_NORMAL_PRIORITY_CLASS;
-            const auto eco = explicit_eco_qos_masks(state.throttling.ControlMask,
-                                                     state.throttling.StateMask);
-            state.applied_throttling_control = eco.control;
-            state.applied_throttling_state = eco.state;
-            state.applied_memory_priority = MEMORY_PRIORITY_BELOW_NORMAL;
-            state.adaptive = true;
-            _background_state.push_back(state);
-            if (!save_journal()) {
-                _background_state.pop_back();
-                if (enabled(60)) failed[0] = true;
-                if (enabled(62)) failed[2] = true;
-                if (enabled(64) && browser) failed[4] = true;
-                if (enabled(65) && worker) failed[5] = true;
-                if (enabled(66) && bar) failed[6] = true;
-                CloseHandle(process);
-            } else {
-                bool okay = true;
-                if (state.priority_touched)
-                    okay = SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS) != FALSE && okay;
-                if (state.throttling_touched) {
-                    PROCESS_POWER_THROTTLING_STATE desired = state.throttling;
-                    desired.ControlMask = eco.control;
-                    desired.StateMask = eco.state;
-                    okay = SetProcessInformation(process, ProcessPowerThrottling,
-                        &desired, sizeof(desired)) != FALSE && okay;
-                }
-                if (state.memory_touched) {
-                    MEMORY_PRIORITY_INFORMATION desired{};
-                    desired.MemoryPriority = MEMORY_PRIORITY_BELOW_NORMAL;
-                    okay = SetProcessInformation(process, ProcessMemoryPriority,
-                        &desired, sizeof(desired)) != FALSE && okay;
-                }
-                if (cpu_requested) {
-                    const size_t tweak = browser ? 64 : worker ? 65 : bar ? 66 : 60;
-                    set_status(tweak, okay ? TweakStatus::Applied : TweakStatus::Failed);
-                }
-                if (memory_requested)
-                    set_status(62, okay ? TweakStatus::Applied : TweakStatus::Failed);
-                if (!okay) {
-                    if (enabled(60)) failed[0] = true;
-                    if (enabled(62)) failed[2] = true;
-                    if (enabled(64) && browser) failed[4] = true;
-                    if (enabled(65) && worker) failed[5] = true;
-                    if (enabled(66) && bar) failed[6] = true;
-                }
-                if (okay) _applied.push_back(
-                    std::string("Background performance guard: ") + entry.szExeFile);
-            }
-        } else {
-            CloseHandle(process);
-        }
-
-        auto advanced = std::find_if(_advanced_processes.begin(),
-            _advanced_processes.end(), [&](const AdvancedProcessState& item) {
-                return item.pid == entry.th32ProcessID &&
-                       item.created_at == created_at;
-            });
-        if ((io_requested || sets_requested) && advanced == _advanced_processes.end()) {
-            HANDLE advanced_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                PROCESS_SET_INFORMATION, FALSE, entry.th32ProcessID);
-            if (!advanced_process) continue;
-            AdvancedProcessState state{};
-            state.pid = entry.th32ProcessID;
-            state.created_at = created_at;
-            state.adaptive = true;
-            if (io_requested && query_io_priority(advanced_process, state.io_priority) &&
-                state.io_priority > 0) {
-                state.io_touched = true;
-                state.applied_io_priority = 0;
-            }
-            if (sets_requested) {
-                ULONG count = 0;
-                GetProcessDefaultCpuSets(advanced_process, nullptr, 0, &count);
-                state.cpu_sets.resize(count);
-                if (!count || GetProcessDefaultCpuSets(advanced_process,
-                    state.cpu_sets.data(), count, &count)) {
-                    state.applied_cpu_sets =
-                        cpu_sets_by_efficiency(advanced_process, false);
-                    state.cpu_sets_touched = !state.applied_cpu_sets.empty();
-                    found_hybrid_sets = found_hybrid_sets ||
-                                        state.cpu_sets_touched;
-                }
-            }
-            if (state.io_touched || state.cpu_sets_touched) {
-                _advanced_processes.push_back(state);
-                const bool logged = save_journal();
-                const bool io_ok = !state.io_touched ||
-                    (logged && set_io_priority(advanced_process, 0));
-                const bool sets_ok = !state.cpu_sets_touched || (logged &&
-                    SetProcessDefaultCpuSets(advanced_process,
-                        state.applied_cpu_sets.data(),
-                        static_cast<ULONG>(state.applied_cpu_sets.size())));
-                if (io_requested)
-                    set_status(61, io_ok ? TweakStatus::Applied : TweakStatus::Failed);
-                if (sets_requested)
-                    set_status(63, sets_ok ? TweakStatus::Applied :
-                               state.applied_cpu_sets.empty() ? TweakStatus::Unsupported :
-                               TweakStatus::Failed);
-                if (!io_ok) failed[1] = true;
-                if (!sets_ok) failed[3] = true;
-            }
-            CloseHandle(advanced_process);
-        }
-    } while (Process32Next(snapshot, &entry));
-    CloseHandle(snapshot);
-
-    const auto finish = [&](size_t index, bool target, bool failed_state) {
-        if (!enabled(index)) return;
-        if (failed_state) set_status(index, TweakStatus::Failed);
-        else set_status(index, target ? TweakStatus::Applied :
-                                        TweakStatus::Skipped);
-    };
-    finish(60, found_general, failed[0]);
-    finish(61, found_general, failed[1]);
-    finish(62, found_general, failed[2]);
-    finish(63, found_hybrid_sets, failed[3]);
-    finish(64, found_browser, failed[4]);
-    finish(65, found_maintenance, failed[5]);
-    finish(66, found_gamebar, failed[6]);
-
-}
-
-bool Optimizer::restore_advanced_processes()
-{
-    bool okay = true;
-    for (auto item = _advanced_processes.rbegin();
-         item != _advanced_processes.rend(); ++item) {
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                                     PROCESS_SET_INFORMATION, FALSE, item->pid);
-        if (!process) continue;
-        ULONGLONG created = 0;
-        if (!process_identity(process, created) || created != item->created_at) {
-            CloseHandle(process); continue;
-        }
-        if (item->io_touched) {
-            ULONG current = 0;
-            if (!query_io_priority(process, current) ||
-                (current != item->io_priority &&
-                 (current != item->applied_io_priority ||
-                  !set_io_priority(process, item->io_priority))))
-                okay = false;
-        }
-        if (item->cpu_sets_touched) {
-            ULONG count = 0;
-            GetProcessDefaultCpuSets(process, nullptr, 0, &count);
-            std::vector<ULONG> current(count);
-            if (count && !GetProcessDefaultCpuSets(process, current.data(), count, &count)) {
-                okay = false;
-            } else if (current != item->cpu_sets) {
-                if (current != item->applied_cpu_sets ||
-                    !SetProcessDefaultCpuSets(process,
-                        item->cpu_sets.empty() ? nullptr : item->cpu_sets.data(),
-                        static_cast<ULONG>(item->cpu_sets.size()))) {
-                    okay = false;
-                } else {
-                    ULONG verified_count = 0;
-                    GetProcessDefaultCpuSets(process, nullptr, 0, &verified_count);
-                    std::vector<ULONG> verified(verified_count);
-                    if ((verified_count && !GetProcessDefaultCpuSets(
-                            process, verified.data(), verified_count,
-                            &verified_count)) || verified != item->cpu_sets)
-                        okay = false;
-                }
-            }
-        }
-        CloseHandle(process);
-    }
-    _advanced_processes.clear();
+    CloseServiceHandle(service);
+    CloseServiceHandle(manager);
     return okay;
 }
 
 bool Optimizer::restore_services()
 {
-    bool okay = true;
-    SC_HANDLE manager = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!manager && !_service_states.empty()) return false;
-    for (auto item = _service_states.rbegin(); item != _service_states.rend(); ++item) {
-        if (!item->touched) continue;
-        SC_HANDLE service = OpenServiceA(manager, item->name.c_str(),
-                                         SERVICE_QUERY_STATUS |
-                                         SERVICE_PAUSE_CONTINUE | SERVICE_START);
-        if (!service) { okay = false; continue; }
-        SERVICE_STATUS_PROCESS status{}; DWORD needed = 0;
-        if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
-                                  reinterpret_cast<BYTE*>(&status), sizeof(status),
-                                  &needed)) okay = false;
-        else if (status.dwCurrentState != item->original_state) {
-            if (status.dwCurrentState != item->applied_state) okay = false;
-            else if (item->original_state == SERVICE_RUNNING) {
-                SERVICE_STATUS ignored{};
-                if (status.dwCurrentState == SERVICE_PAUSED) {
-                    if (!ControlService(service, SERVICE_CONTROL_CONTINUE, &ignored) ||
-                        !wait_service_state(service, SERVICE_RUNNING, 5000)) okay = false;
-                } else if (!StartServiceA(service, 0, nullptr) ||
-                           !wait_service_state(service, SERVICE_RUNNING, 10000)) okay = false;
-            }
+    for (size_t index = _service_states.size(); index > 0; --index)
+    {
+        if (restore_service(_service_states[index - 1]))
+        {
+            _service_states.erase(_service_states.begin() +
+                                  static_cast<std::ptrdiff_t>(index - 1));
         }
-        CloseServiceHandle(service);
     }
-    if (manager) CloseServiceHandle(manager);
-    _service_states.clear();
+    return _service_states.empty();
+}
+
+void Optimizer::optimize_dns(const ActiveAdapter& adapter)
+{
+    if (!enabled(45) || _dns_state.touched)
+    {
+        return;
+    }
+    std::wstring original;
+    WSADATA winsock{};
+    if (!current_dns_servers(adapter.id, original) ||
+        WSAStartup(MAKEWORD(2, 2), &winsock) != 0)
+    {
+        set_status(45, TweakStatus::Unsupported);
+        return;
+    }
+    struct Candidate
+    {
+        const char* primary;
+        const wchar_t* pair;
+    };
+    static const Candidate candidates[] = {
+        {"1.1.1.1", L"1.1.1.1,1.0.0.1"},
+        {"8.8.8.8", L"8.8.8.8,8.8.4.4"},
+        {"9.9.9.9", L"9.9.9.9,149.112.112.112"}
+    };
+    const std::string current = effective_dns_server(adapter.index);
+    const int current_latency = current.empty() ? -1 : dns_latency_ms(current.c_str());
+    int best_latency = current_latency;
+    const Candidate* best = nullptr;
+    // Without a measured reference there is nothing to compare with.
+    for (const Candidate& candidate : candidates)
+    {
+        const int latency = current_latency < 0 ? -1 :
+                            dns_latency_ms(candidate.primary);
+        if (latency >= 0 && latency < best_latency)
+        {
+            best_latency = latency;
+            best = &candidate;
+        }
+    }
+    WSACleanup();
+    if (current_latency < 0)
+    {
+        set_status(45, TweakStatus::Skipped);
+        return;
+    }
+    if (!best || best_latency + 2 >= current_latency)
+    {
+        set_status(45, TweakStatus::AlreadyConfigured);
+        return;
+    }
+    _dns_state.interface_id = adapter.id;
+    _dns_state.original = original;
+    _dns_state.applied = best->pair;
+    _dns_state.touched = true;
+    std::wstring verified;
+    const bool okay = save_journal() &&
+        set_dns_servers(adapter.id, _dns_state.applied) &&
+        current_dns_servers(adapter.id, verified) &&
+        same_dns_servers(verified, _dns_state.applied);
+    if (!okay)
+    {
+        restore_dns();
+        save_journal();
+    }
+    record(okay, 45, "Fastest DNS for active adapter");
+}
+
+// Returns false only when Nebula could not undo the settings it applied to the
+// adapter; may_restart is false whenever a game could be running.
+bool Optimizer::optimize_network(bool may_restart)
+{
+    if (!any_enabled(NETWORK_TWEAKS))
+    {
+        return true;
+    }
+    ActiveAdapter adapter{};
+    if (!active_adapter(adapter))
+    {
+        for (size_t index : NETWORK_TWEAKS)
+        {
+            set_status(index, TweakStatus::Unsupported);
+        }
+        return true;
+    }
+    optimize_dns(adapter);
+    if (!may_restart || _network_restart_needed)
+    {
+        return true; // Driver values need a reconnect: only before a launch.
+    }
+    bool changed = false;
+    for (size_t tweak : DRIVER_TWEAKS)
+    {
+        if (!enabled(tweak))
+        {
+            continue;
+        }
+        const bool wifi_only = tweak == 52 || tweak == 53 || tweak == 74;
+        const bool ethernet_only = tweak >= 46 && tweak <= 50;
+        const std::vector<NetworkDriver::Setting> settings =
+            (wifi_only && adapter.type != IF_TYPE_IEEE80211) ||
+            (ethernet_only && adapter.type != IF_TYPE_ETHERNET_CSMACD) ?
+            std::vector<NetworkDriver::Setting>{} :
+            NetworkDriver::resolve(adapter.registry_path, tweak);
+        if (settings.empty())
+        {
+            set_status(tweak, TweakStatus::Unsupported);
+        }
+        for (const NetworkDriver::Setting& setting : settings)
+        {
+            const size_t previous = _registry_state.size();
+            if (setting.type == REG_DWORD)
+            {
+                set_dword(HKEY_LOCAL_MACHINE, adapter.registry_path.c_str(),
+                    setting.keyword.c_str(),
+                    std::strtoul(setting.value.c_str(), nullptr, 0), tweak,
+                    TWEAK_CATALOG[tweak].label);
+            }
+            else
+            {
+                set_string(HKEY_LOCAL_MACHINE, adapter.registry_path.c_str(),
+                    setting.keyword.c_str(), setting.value, tweak,
+                    TWEAK_CATALOG[tweak].label);
+            }
+            changed = changed || _registry_state.size() > previous;
+        }
+    }
+    if (!changed)
+    {
+        return true;
+    }
+    _network_device_instance = adapter.device_instance;
+    _network_restart_needed = true;
+    save_journal();
+    bool connected = NetworkDriver::restart(_network_device_instance);
+    const ULONGLONG deadline = GetTickCount64() + 15000;
+    ActiveAdapter check{};
+    while (connected && !active_adapter(check))
+    {
+        if (GetTickCount64() >= deadline)
+        {
+            connected = false;
+            break;
+        }
+        Sleep(200);
+    }
+    if (connected)
+    {
+        return true;
+    }
+    bool restored = true;
+    for (size_t tweak : DRIVER_TWEAKS)
+    {
+        if (enabled(tweak) && _tweak_status[tweak] == TweakStatus::Configured)
+        {
+            _tweak_status[tweak] = TweakStatus::Failed;
+        }
+        restored = restore_registry(tweak) && restored;
+    }
+    restored = restore_network() && restored;
+    save_journal();
+    return restored;
+}
+
+bool Optimizer::restore_dns()
+{
+    if (!_dns_state.touched)
+    {
+        return true;
+    }
+    std::wstring current;
+    if (!current_dns_servers(_dns_state.interface_id, current))
+    {
+        // Adapter unplugged: keep the entry, it is retried when it is back.
+        return true;
+    }
+    if (same_dns_servers(current, _dns_state.original) ||
+        !same_dns_servers(current, _dns_state.applied))
+    {
+        _dns_state = {};
+        return true;
+    }
+    if (!set_dns_servers(_dns_state.interface_id, _dns_state.original) ||
+        !current_dns_servers(_dns_state.interface_id, current) ||
+        !same_dns_servers(current, _dns_state.original))
+    {
+        return false;
+    }
+    _dns_state = {};
+    return true;
+}
+
+// The registry values are already back. The adapter restart that makes the
+// driver read them waits for the end of the game and stays in the journal.
+bool Optimizer::restore_network()
+{
+    const bool okay = restore_dns();
+    if (!_network_restart_needed || GameProcess::in_use(_baseline_game_path))
+    {
+        return okay;
+    }
+    if (NetworkDriver::present(_network_device_instance) &&
+        !NetworkDriver::restart(_network_device_instance))
+    {
+        return false;
+    }
+    _network_restart_needed = false;
+    _network_device_instance.clear();
     return okay;
 }
 
-bool Optimizer::restore_service(const char* name)
+// Primary display only, and only before a launch: a mode change while a match
+// is running would interrupt it.
+void Optimizer::optimize_display_refresh()
 {
-    const auto item = std::find_if(_service_states.begin(),
-        _service_states.end(), [&](const ServiceState& state) {
-            return _stricmp(state.name.c_str(), name) == 0;
-        });
-    if (item == _service_states.end())
-        return true;
-
-    SC_HANDLE manager = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!manager)
-        return false;
-    SC_HANDLE service = OpenServiceA(manager, item->name.c_str(),
-                                     SERVICE_QUERY_STATUS |
-                                     SERVICE_PAUSE_CONTINUE | SERVICE_START);
-    if (!service) {
-        CloseServiceHandle(manager);
-        return false;
-    }
-
-    SERVICE_STATUS_PROCESS status{};
-    DWORD needed = 0;
-    bool okay = QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
-        reinterpret_cast<BYTE*>(&status), sizeof(status), &needed) != FALSE;
-    if (okay && status.dwCurrentState != item->original_state) {
-        if (status.dwCurrentState != item->applied_state) {
-            // A user or Windows changed the service after Nebula. Do not
-            // overwrite that third-party state.
-            okay = false;
-        } else if (item->original_state == SERVICE_RUNNING) {
-            SERVICE_STATUS ignored{};
-            if (status.dwCurrentState == SERVICE_PAUSED) {
-                okay = ControlService(service, SERVICE_CONTROL_CONTINUE,
-                    &ignored) != FALSE &&
-                    wait_service_state(service, SERVICE_RUNNING, 5000);
-            } else if (status.dwCurrentState == SERVICE_STOPPED) {
-                okay = StartServiceA(service, 0, nullptr) != FALSE &&
-                    wait_service_state(service, SERVICE_RUNNING, 10000);
-            } else {
-                okay = false;
-            }
-        } else {
-            // pause_service only changes a running service. Keep this branch
-            // conservative if a future backend records another initial state.
-            okay = false;
-        }
-    }
-
-    CloseServiceHandle(service);
-    CloseServiceHandle(manager);
-    if (!okay)
-        return false;
-
-    _service_states.erase(item);
-    return save_journal();
-}
-
-void Optimizer::optimize_network(bool may_restart)
-{
-    bool any = false;
-    for (size_t index = 45; index <= 53; ++index)
-        any = any || enabled(index);
-    any = any || enabled(74);
-    if (!any) return;
-    ActiveAdapterInfo adapter{};
-    if (!active_adapter(adapter)) {
-        for (size_t index = 45; index <= 53; ++index)
-            if (enabled(index)) set_status(index, TweakStatus::Unsupported);
-        if (enabled(74)) set_status(74, TweakStatus::Unsupported);
+    if (!enabled(28))
+    {
         return;
     }
-    const bool ethernet = adapter.type == IF_TYPE_ETHERNET_CSMACD;
-    const bool wifi = adapter.type == IF_TYPE_IEEE80211;
-    _network_device_instance = adapter.device_instance;
-    save_journal();
-
-    auto property = [&](size_t tweak, const std::vector<const char*>& keywords,
-                        const std::vector<std::string>& wanted) {
-        if (!enabled(tweak)) return;
-        if (!may_restart) { set_status(tweak, TweakStatus::Skipped); return; }
-        for (const char* keyword : keywords) {
-            DWORD type = 0, number = 0; std::string text;
-            if (!driver_enum_value(adapter, keyword, wanted, type, text, number))
-                continue;
-            const size_t previous = _registry_state.size();
-            const bool okay = type == REG_DWORD ?
-                set_dword(HKEY_LOCAL_MACHINE, adapter.registry_path.c_str(),
-                          keyword, number, TWEAK_CATALOG[tweak].label) :
-                set_string(HKEY_LOCAL_MACHINE, adapter.registry_path.c_str(),
-                           keyword, text, TWEAK_CATALOG[tweak].label);
-            if (okay && _registry_state.size() > previous)
-                _network_restart_needed = true;
-            return;
-        }
-        set_status(tweak, TweakStatus::Unsupported);
-    };
-
-    if (enabled(45)) {
-        GetInterfaceDnsSettingsFn get = nullptr;
-        SetInterfaceDnsSettingsFn set = nullptr;
-        FreeInterfaceDnsSettingsFn release = nullptr;
-        WSADATA winsock{};
-        if (!dns_api(get, set, release) || WSAStartup(MAKEWORD(2,2), &winsock) != 0) {
-            set_status(45, TweakStatus::Unsupported);
-        } else {
-            const std::wstring original = current_dns_servers(adapter.id);
-            const std::string current = effective_dns_server(adapter.index);
-            struct Candidate { const char* primary; const wchar_t* pair; };
-            const Candidate candidates[] = {
-                {"1.1.1.1", L"1.1.1.1,1.0.0.1"},
-                {"8.8.8.8", L"8.8.8.8,8.8.4.4"},
-                {"9.9.9.9", L"9.9.9.9,149.112.112.112"}
-            };
-            int current_latency = current.empty() ? -1 : dns_latency_ms(current.c_str());
-            int best_latency = current_latency;
-            const Candidate* best = nullptr;
-            for (const Candidate& candidate : candidates) {
-                const int latency = dns_latency_ms(candidate.primary);
-                if (latency >= 0 && (best_latency < 0 || latency < best_latency)) {
-                    best_latency = latency; best = &candidate;
-                }
-            }
-            if (!best || (current_latency >= 0 &&
-                          best_latency + 2 >= current_latency)) {
-                set_status(45, TweakStatus::AlreadyConfigured);
-            } else {
-                _dns_state.interface_id = adapter.id;
-                _dns_state.original = original;
-                _dns_state.applied = best->pair;
-                _dns_state.touched = true;
-                if (!save_journal() || !set_dns_servers(adapter.id, _dns_state.applied) ||
-                    !same_dns_servers(current_dns_servers(adapter.id), _dns_state.applied)) {
-                    if (same_dns_servers(current_dns_servers(adapter.id), _dns_state.applied))
-                        set_dns_servers(adapter.id, original);
-                    _dns_state = {};
-                    save_journal();
-                    set_status(45, TweakStatus::Failed);
-                } else {
-                    set_status(45, TweakStatus::Applied);
-                    _applied.push_back("Fastest DNS for active adapter");
-                }
-            }
-            WSACleanup();
-        }
-    }
-    if (ethernet) {
-        property(46, {"*RSS"}, {"enabled", "on"});
-        property(47, {"*InterruptModeration", "InterruptModeration"},
-                 {"disabled", "off"});
-        property(48, {"*RscIPv4", "*RscIPv6", "RSC"},
-                 {"disabled", "off"});
-        property(49, {"*EEE", "EEELinkAdvertisement", "AdvancedEEE",
-                      "EnableGreenEthernet"}, {"disabled", "off"});
-        property(50, {"*FlowControl", "FlowControl"}, {"disabled", "off"});
-    } else {
-        for (size_t index = 46; index <= 50; ++index)
-            if (enabled(index)) set_status(index, TweakStatus::Unsupported);
-    }
-    // The device power checkbox is not a stable NDIS advanced property. It is
-    // intentionally skipped unless a driver exposes a real enumerated setting.
-    property(51, {"PowerSavingMode", "PowerSaveMode"},
-             {"disabled", "maximum performance", "off"});
-    if (wifi) {
-        property(52, {"MIMOPowerSaveMode", "MimoPowerSaveMode"},
-                 {"no smps"});
-        property(53, {"TransmitPower", "*TransmitPower"},
-                 {"highest", "maximum"});
-        property(74, {"RoamingAggressiveness", "RoamAggressiveness",
-                      "*RoamingAggressiveness"},
-                 {"lowest", "low", "minimum"});
-    } else {
-        if (enabled(52)) set_status(52, TweakStatus::Unsupported);
-        if (enabled(53)) set_status(53, TweakStatus::Unsupported);
-        if (enabled(74)) set_status(74, TweakStatus::Unsupported);
-    }
-    if (_network_restart_needed) {
-        save_journal();
-        bool connected = restart_adapter_device(_network_device_instance);
-        const ULONGLONG deadline = GetTickCount64() + 15000;
-        while (connected && GetTickCount64() < deadline) {
-            ActiveAdapterInfo check{};
-            if (active_adapter(check)) break;
-            Sleep(200);
-        }
-        ActiveAdapterInfo check{};
-        connected = connected && active_adapter(check);
-        if (!connected) {
-            for (size_t index = 46; index <= 53; ++index)
-                if (enabled(index) && _tweak_status[index] == TweakStatus::Applied)
-                    _tweak_status[index] = TweakStatus::Failed;
-            if (enabled(74) && _tweak_status[74] == TweakStatus::Applied)
-                _tweak_status[74] = TweakStatus::Failed;
-            const bool rolled_back = restore_registry();
-            const bool network_restored = restore_network();
-            if (rolled_back && network_restored) {
-                save_journal();
-            } else {
-                _recovery_failed = true;
-                _restoration_status = "Network recovery incomplete";
-            }
-        }
-    }
-}
-
-bool Optimizer::restore_network()
-{
-    bool okay = true;
-    if (_dns_state.touched) {
-        const std::wstring current = current_dns_servers(_dns_state.interface_id);
-        if (!same_dns_servers(current, _dns_state.original)) {
-            if (!same_dns_servers(current, _dns_state.applied) ||
-                !set_dns_servers(_dns_state.interface_id, _dns_state.original) ||
-                !same_dns_servers(current_dns_servers(_dns_state.interface_id),
-                                  _dns_state.original))
-                okay = false;
-        }
-        if (okay) _dns_state = {};
-    }
-    if (!_network_restart_needed) {
-        _network_device_instance.clear();
-        return okay;
-    }
-    const bool restarted = restart_adapter_device(_network_device_instance);
-    if (restarted) {
-        _network_restart_needed = false;
-        _network_device_instance.clear();
-    }
-    return okay && restarted;
-}
-
-void Optimizer::optimize_display_refresh(DWORD game_pid)
-{
     DISPLAY_DEVICEA device{};
     device.cb = sizeof(device);
     bool found = false;
-    std::string target_device;
-    if (game_pid) {
-        GameWindowSearch search{game_pid, nullptr, 0};
-        EnumWindows(find_game_window, reinterpret_cast<LPARAM>(&search));
-        if (!search.window) { return; }
-        MONITORINFOEXA monitor{};
-        monitor.cbSize = sizeof(monitor);
-        if (GetMonitorInfoA(MonitorFromWindow(search.window, MONITOR_DEFAULTTONEAREST),
-                            &monitor))
-            target_device = monitor.szDevice;
-    }
-    for (DWORD index = 0; EnumDisplayDevicesA(nullptr, index, &device, 0); ++index) {
-        if ((!target_device.empty() && _stricmp(device.DeviceName, target_device.c_str()) == 0) ||
-            (target_device.empty() && (device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE))) {
-            found = true; break;
+    for (DWORD index = 0; EnumDisplayDevicesA(nullptr, index, &device, 0); ++index)
+    {
+        if (device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)
+        {
+            found = true;
+            break;
         }
         device = {};
         device.cb = sizeof(device);
     }
-    if (!found) {
-        _display_refresh_checked = true;
-        set_status(28, TweakStatus::Failed);
-        return;
-    }
-    _display_refresh_checked = true;
     DEVMODEA current{};
     current.dmSize = sizeof(current);
-    if (!EnumDisplaySettingsA(device.DeviceName, ENUM_CURRENT_SETTINGS, &current)) {
+    if (!found || !EnumDisplaySettingsA(device.DeviceName, ENUM_CURRENT_SETTINGS,
+                                        &current))
+    {
         set_status(28, TweakStatus::Failed);
         return;
     }
     DEVMODEA best = current;
-    for (DWORD index = 0; ; ++index) {
+    for (DWORD index = 0; ; ++index)
+    {
         DEVMODEA candidate{};
         candidate.dmSize = sizeof(candidate);
         if (!EnumDisplaySettingsA(device.DeviceName, index, &candidate))
+        {
             break;
+        }
         if (candidate.dmPelsWidth == current.dmPelsWidth &&
             candidate.dmPelsHeight == current.dmPelsHeight &&
             candidate.dmBitsPerPel == current.dmBitsPerPel &&
             candidate.dmDisplayOrientation == current.dmDisplayOrientation &&
             candidate.dmDisplayFixedOutput == current.dmDisplayFixedOutput &&
             candidate.dmDisplayFrequency > best.dmDisplayFrequency)
+        {
             best = candidate;
+        }
     }
-    if (best.dmDisplayFrequency <= current.dmDisplayFrequency) {
-        set_status(28, TweakStatus::Skipped);
+    if (best.dmDisplayFrequency <= current.dmDisplayFrequency)
+    {
+        set_status(28, TweakStatus::AlreadyConfigured);
         return;
     }
-    if (ChangeDisplaySettingsExA(device.DeviceName, &best, nullptr,
-                                 CDS_TEST, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+    if (ChangeDisplaySettingsExA(device.DeviceName, &best, nullptr, CDS_TEST,
+                                 nullptr) != DISP_CHANGE_SUCCESSFUL)
+    {
         set_status(28, TweakStatus::Failed);
         return;
     }
@@ -3863,82 +3820,58 @@ void Optimizer::optimize_display_refresh(DWORD game_pid)
                       current.dmBitsPerPel, current.dmDisplayOrientation,
                       current.dmDisplayFixedOutput, current.dmPosition.x,
                       current.dmPosition.y, best.dmDisplayFrequency};
-    if (!save_journal()) {
-        _display_state = {};
-        set_status(28, TweakStatus::Failed);
-        return;
-    }
-    if (ChangeDisplaySettingsExA(device.DeviceName, &best, nullptr,
-                                 0, nullptr) != DISP_CHANGE_SUCCESSFUL) {
-        if (restore_display())
-            save_journal();
-        set_status(28, TweakStatus::Failed);
-        return;
-    }
     DEVMODEA verified{};
     verified.dmSize = sizeof(verified);
-    if (!EnumDisplaySettingsA(device.DeviceName, ENUM_CURRENT_SETTINGS, &verified) ||
-        verified.dmDisplayFrequency != best.dmDisplayFrequency) {
-        if (restore_display())
-            save_journal();
-        set_status(28, TweakStatus::Failed);
-        return;
+    const bool okay = save_journal() &&
+        ChangeDisplaySettingsExA(device.DeviceName, &best, nullptr, 0,
+                                 nullptr) == DISP_CHANGE_SUCCESSFUL &&
+        EnumDisplaySettingsA(device.DeviceName, ENUM_CURRENT_SETTINGS, &verified) &&
+        verified.dmDisplayFrequency == best.dmDisplayFrequency;
+    if (!okay)
+    {
+        restore_display();
+        save_journal();
     }
-    set_status(28, TweakStatus::Applied);
-    _applied.push_back("Display refresh rate raised");
+    record(okay, 28, "Display refresh rate raised");
 }
 
 bool Optimizer::restore_display()
 {
     if (_display_state.device.empty())
+    {
         return true;
+    }
     DEVMODEA current{};
     current.dmSize = sizeof(current);
-    if (!EnumDisplaySettingsA(_display_state.device.c_str(),
-                              ENUM_CURRENT_SETTINGS, &current))
-        return false;
-    if (current.dmPelsWidth == _display_state.width &&
-        current.dmPelsHeight == _display_state.height &&
-        current.dmBitsPerPel == _display_state.bits_per_pel &&
-        current.dmDisplayOrientation == _display_state.orientation &&
-        current.dmDisplayFixedOutput == _display_state.fixed_output &&
-        current.dmPosition.x == _display_state.position_x &&
-        current.dmPosition.y == _display_state.position_y &&
-        current.dmDisplayFrequency == _display_state.frequency) {
+    const bool readable = EnumDisplaySettingsA(_display_state.device.c_str(),
+                                               ENUM_CURRENT_SETTINGS, &current);
+    // The change was temporary, so an unplugged display needs nothing. Any other
+    // mode than ours was chosen by the user.
+    if (!readable || !_display_state.applied_frequency ||
+        current.dmPelsWidth != _display_state.width ||
+        current.dmPelsHeight != _display_state.height ||
+        current.dmBitsPerPel != _display_state.bits_per_pel ||
+        current.dmDisplayOrientation != _display_state.orientation ||
+        current.dmDisplayFixedOutput != _display_state.fixed_output ||
+        current.dmPosition.x != _display_state.position_x ||
+        current.dmPosition.y != _display_state.position_y ||
+        current.dmDisplayFrequency != _display_state.applied_frequency)
+    {
         _display_state = {};
         return true;
     }
-    if (_display_state.applied_frequency &&
-        (current.dmPelsWidth != _display_state.width ||
-         current.dmPelsHeight != _display_state.height ||
-         current.dmBitsPerPel != _display_state.bits_per_pel ||
-         current.dmDisplayOrientation != _display_state.orientation ||
-         current.dmDisplayFixedOutput != _display_state.fixed_output ||
-         current.dmPosition.x != _display_state.position_x ||
-         current.dmPosition.y != _display_state.position_y ||
-         current.dmDisplayFrequency != _display_state.applied_frequency))
-        return false;
-    DEVMODEA original{};
-    original.dmSize = sizeof(original);
+    DEVMODEA original = current;
     original.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
                         DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION |
                         DM_DISPLAYFIXEDOUTPUT | DM_POSITION;
-    original.dmPelsWidth = _display_state.width;
-    original.dmPelsHeight = _display_state.height;
-    original.dmBitsPerPel = _display_state.bits_per_pel;
     original.dmDisplayFrequency = _display_state.frequency;
-    original.dmDisplayOrientation = _display_state.orientation;
-    original.dmDisplayFixedOutput = _display_state.fixed_output;
-    original.dmPosition.x = _display_state.position_x;
-    original.dmPosition.y = _display_state.position_y;
-    const bool okay = ChangeDisplaySettingsExA(
-        _display_state.device.c_str(), &original, nullptr, CDS_TEST, nullptr) ==
-        DISP_CHANGE_SUCCESSFUL &&
-        ChangeDisplaySettingsExA(_display_state.device.c_str(), &original,
-                                 nullptr, 0, nullptr) == DISP_CHANGE_SUCCESSFUL;
-    if (okay)
-        _display_state = {};
-    return okay;
+    if (ChangeDisplaySettingsExA(_display_state.device.c_str(), &original, nullptr,
+                                 0, nullptr) != DISP_CHANGE_SUCCESSFUL)
+    {
+        return false;
+    }
+    _display_state = {};
+    return true;
 }
 
 void Optimizer::optimize_desktop_effects()
@@ -4006,310 +3939,588 @@ void Optimizer::optimize_desktop_effects()
         }
         if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
     }
-
-    if (enabled(70))
-        set_dword(HKEY_CURRENT_USER,
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            "EnableTransparency", 0, "Session transparency off");
 }
 
 bool Optimizer::restore_desktop_effects()
 {
-    bool okay = true;
-    if (_desktop_state.animations_touched) {
+    if (_desktop_state.animations_touched)
+    {
         ANIMATIONINFO current{};
         current.cbSize = sizeof(current);
-        if (!SystemParametersInfoA(SPI_GETANIMATION, sizeof(current), &current, 0)) {
-            okay = false;
-        } else if ((current.iMinAnimate != FALSE) !=
-                   _desktop_state.animations_original) {
-            if ((current.iMinAnimate != FALSE) !=
-                _desktop_state.animations_applied) {
-                okay = false;
-            } else {
-                ANIMATIONINFO original{sizeof(ANIMATIONINFO),
-                    _desktop_state.animations_original ? TRUE : FALSE};
-                ANIMATIONINFO verified{};
-                verified.cbSize = sizeof(verified);
-                if (!SystemParametersInfoA(SPI_SETANIMATION, sizeof(original),
-                                           &original, SPIF_SENDCHANGE) ||
-                    !SystemParametersInfoA(SPI_GETANIMATION, sizeof(verified),
-                                           &verified, 0) ||
-                    (verified.iMinAnimate != FALSE) !=
-                        _desktop_state.animations_original)
-                    okay = false;
-            }
-        }
+        ANIMATIONINFO original{sizeof(ANIMATIONINFO),
+                               _desktop_state.animations_original ? TRUE : FALSE};
+        _desktop_state.animations_touched =
+            !SystemParametersInfoA(SPI_GETANIMATION, sizeof(current), &current, 0) ||
+            ((current.iMinAnimate != FALSE) == _desktop_state.animations_applied &&
+             !SystemParametersInfoA(SPI_SETANIMATION, sizeof(original), &original,
+                                    SPIF_SENDCHANGE));
     }
-    if (_desktop_state.slideshow_touched) {
+    if (_desktop_state.slideshow_touched)
+    {
         const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         IDesktopWallpaper* wallpaper = nullptr;
-        if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr,
-            CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wallpaper))) || !wallpaper) {
-            okay = false;
-        } else {
-            DESKTOP_SLIDESHOW_STATE state =
-                static_cast<DESKTOP_SLIDESHOW_STATE>(DSS_DISABLED);
-            if (FAILED(wallpaper->GetStatus(&state))) {
-                okay = false;
-            } else {
-                const bool current = (state & DSS_ENABLED) != 0;
-                if (current != _desktop_state.slideshow_original &&
-                    (current != _desktop_state.slideshow_applied ||
-                     FAILED(wallpaper->Enable(
-                         _desktop_state.slideshow_original ? TRUE : FALSE))))
-                    okay = false;
-            }
+        DESKTOP_SLIDESHOW_STATE state =
+            static_cast<DESKTOP_SLIDESHOW_STATE>(DSS_DISABLED);
+        if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr,
+                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wallpaper))) && wallpaper)
+        {
+            _desktop_state.slideshow_touched =
+                FAILED(wallpaper->GetStatus(&state)) ||
+                (((state & DSS_ENABLED) != 0) == _desktop_state.slideshow_applied &&
+                 FAILED(wallpaper->Enable(
+                     _desktop_state.slideshow_original ? TRUE : FALSE)));
             wallpaper->Release();
         }
-        if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
+        if (initialized == S_OK || initialized == S_FALSE)
+        {
+            CoUninitialize();
+        }
     }
-    if (okay) _desktop_state = {};
-    return okay;
+    return !_desktop_state.animations_touched && !_desktop_state.slideshow_touched;
 }
 
 bool Optimizer::optimize(const std::string& game_path, bool launch_if_missing)
 {
     const std::lock_guard<std::recursive_mutex> lock(_state_mutex);
-    if (_recovery_failed || (_saved_tweaks && _saved_tweaks->blocked())) {
-        _last_error = _restoration_status;
-        if (_last_error.empty() && _saved_tweaks)
-            _last_error = _saved_tweaks->error();
+    if (shutting_down)
+    {
+        _last_error = "Nebula is closing";
         return false;
     }
-    if (_is_optimized) {
+    settle_deferred();
+    if (_recovery_failed || (_saved_tweaks && _saved_tweaks->blocked()))
+    {
+        _last_error = _restoration_status;
+        if (_last_error.empty() && _saved_tweaks)
+        {
+            _last_error = _saved_tweaks->error();
+        }
+        return false;
+    }
+    if (_is_optimized)
+    {
         _last_error = "A session is already active";
         return false;
     }
 
     _applied.clear();
     _failed.clear();
-    for (size_t index = 0; index < _tweak_status.size(); ++index)
-        _tweak_status[index] = enabled(index) ? TweakStatus::On : TweakStatus::Off;
-    for (size_t index = 26; index < _tweak_status.size(); ++index)
-        set_status(index, TweakStatus::Skipped);
-    for (size_t index : {size_t(11), size_t(12), size_t(13), size_t(14),
-                         size_t(19), size_t(20), size_t(21), size_t(22)})
-        set_status(index, TweakStatus::Skipped);
+    for (size_t index = 0; index < TWEAK_COUNT; ++index)
+    {
+        reset_status(index);
+    }
+    // These depend on a running game or on a moment before its launch.
+    for (const auto* group : {&GAME_TWEAKS, &BACKGROUND_TWEAKS, &LAUNCH_TWEAKS})
+    {
+        for (size_t index : *group)
+        {
+            set_status(index, TweakStatus::Skipped);
+        }
+    }
     _last_error.clear();
-    _last_helper_scan = GetTickCount64();
-    _last_adaptive_scan = _last_helper_scan;
     _restoration_status.clear();
     _restoration_succeeded = false;
-    _display_refresh_checked = false;
     _baseline_game_path = game_path;
-    const bool game_already_active = !game_path.empty() &&
-                                     is_game_active(game_path);
     save_power_plan(_saved_power_plan_guid, sizeof(_saved_power_plan_guid));
-    if (!save_journal()) {
+    if (!save_journal())
+    {
         _last_error = "Could not create recovery log";
         return false;
     }
-    if (!start_recovery_watchdog()) {
+    if (!start_recovery_watchdog())
+    {
         _last_error = "Could not start recovery watchdog";
-        DeleteFileA(_journal_path.c_str());
+        if (!has_unrestored_state())
+        {
+            NebulaStorage::remove(_journal_path);
+        }
         return false;
     }
-    optimize_network(game_path.empty() ||
-                     (launch_if_missing && !game_already_active));
-    if (_recovery_failed) {
-        _last_error = _restoration_status;
+    _is_optimized = true;
+    const auto abandon = [this](const std::string& reason)
+    {
+        restore();
+        _last_error = reason;
         return false;
+    };
+
+    const bool game_running = is_game_running_now();
+    const bool before_launch = !game_running &&
+                               (game_path.empty() || launch_if_missing);
+    if (!optimize_network(before_launch))
+    {
+        return abandon("Network recovery incomplete");
     }
-    const bool power_session_needed = enabled(0) || enabled(23) ||
-                                      enabled(24) || enabled(25) ||
-                                      enabled(37) || enabled(38) || enabled(39) ||
-                                      enabled(44) || enabled(71) ||
-                                      enabled(72) || enabled(73);
-    const bool power_session_ready = !power_session_needed ||
-                                     begin_session_power_plan();
-    if (_recovery_failed) {
-        _last_error = _restoration_status;
-        return false;
-    }
-    if (!power_session_ready) {
-        for (size_t index : {size_t(0), size_t(23), size_t(24), size_t(25),
-                             size_t(37), size_t(38), size_t(39), size_t(44),
-                             size_t(71), size_t(72), size_t(73)})
-            if (enabled(index))
-                set_status(index, TweakStatus::Failed);
-        _failed.push_back("Temporary power plan unavailable");
-    }
-    if (power_session_ready && enabled(23))
-        set_ac_power_setting(0, _cpu_epp_percent, 23, "AC CPU performance preference");
-    if (power_session_ready && enabled(24))
-        set_ac_power_setting(1, 0, 24, "AC PCIe link power saving off");
-    if (power_session_ready && enabled(25))
-        set_ac_power_setting(2, 2, 25, "AC CPU boost: Aggressive");
-    if (power_session_ready && enabled(44))
-        set_ac_power_setting(7, _cpu_minimum_percent, 44, "AC CPU minimum");
-    if (power_session_ready && enabled(37)) {
-        set_ac_power_setting(3, _core_parking_percent, 37, "Core parking minimum");
-        set_ac_power_setting(4, _core_parking_percent, 37, "Core parking efficiency class");
-    }
-    if (power_session_ready && enabled(38))
-        set_ac_power_setting(5, 0, 38, "AC Wi-Fi performance");
-    if (power_session_ready && enabled(39))
-        set_ac_power_setting(6, 0, 39, "USB selective suspend off");
-    if (power_session_ready && enabled(71))
-        set_ac_power_setting(8, 0, 71, "AC AHCI link power saving off");
-    if (power_session_ready && enabled(72)) {
-        const bool primary = set_ac_power_setting(
-            9, 0, 72, "AC NVMe transition latency: 0 ms");
-        const bool secondary = set_ac_power_setting(
-            10, 0, 72, "AC NVMe transition latency: 0 ms");
-        if (primary || secondary) set_status(72, TweakStatus::Applied);
-    }
-    if (power_session_ready && enabled(73))
-        set_ac_power_setting(11, 0, 73, "AC disk idle timeout off");
-    if (enabled(28) && game_path.empty())
+    if (before_launch)
+    {
         optimize_display_refresh();
-
-    if (enabled(1)) {
-        _power_request_active = SetThreadExecutionState(
-            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) != 0;
-        record(_power_request_active, "Sleep paused during session");
     }
-
-    if (enabled(2))
-        set_dword(HKEY_CURRENT_USER, "System\\GameConfigStore", "GameDVR_Enabled", 0,
-                  "Game DVR off");
-    if (enabled(3))
-        set_dword(HKEY_CURRENT_USER,
-                  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
-                  "AppCaptureEnabled", 0, "Background capture off");
-    if (enabled(4))
-        set_dword(HKEY_CURRENT_USER, "Software\\Microsoft\\GameBar",
-                  "ShowStartupPanel", 0, "Game Bar popup off");
-    if (enabled(5)) {
-        set_dword(HKEY_CURRENT_USER, "Software\\Microsoft\\GameBar",
-                  "AllowAutoGameMode", 1, "Game Mode allowed");
-        set_dword(HKEY_CURRENT_USER, "Software\\Microsoft\\GameBar",
-                  "AutoGameModeEnabled", 1, "Game Mode on");
-    }
-
-    // Keep MMCSS inside documented ranges. GPU Priority is documented as unused.
-    if (enabled(6))
-        set_dword(HKEY_LOCAL_MACHINE, MMCSS_PROFILE, "NetworkThrottlingIndex",
-                  0xFFFFFFFF, "MMCSS network throttling off");
-    if (enabled(7))
-        set_dword(HKEY_LOCAL_MACHINE, MMCSS_PROFILE, "SystemResponsiveness",
-                  _mmcss_reserve_percent,
-                  "MMCSS system reserve");
-    if (enabled(8))
-        set_dword(HKEY_LOCAL_MACHINE, MMCSS_GAMES, "Priority", 6,
-                  "MMCSS game priority");
-    if (enabled(9))
-        set_string(HKEY_LOCAL_MACHINE, MMCSS_GAMES, "Scheduling Category", "Medium",
-                   "MMCSS game scheduling");
-    if (enabled(10))
-        set_dword(HKEY_LOCAL_MACHINE,
-                  "SYSTEM\\CurrentControlSet\\Control\\PriorityControl",
-                  "Win32PrioritySeparation", 0x26,
-                  "Foreground CPU scheduling");
-
-    if (enabled(11) || enabled(19) || enabled(20) || enabled(21) || enabled(22) ||
-        enabled(29) || enabled(30) || enabled(31) || enabled(32) ||
-        enabled(33) || enabled(34) || enabled(35) || enabled(36))
-        throttle_background_processes();
-
-    if (enabled(15))
-        set_dword(HKEY_CURRENT_USER, "Software\\Microsoft\\GameBar",
-                  "UseNexusForGameBarEnabled", 0, "Controller Game Bar shortcut off");
-    if (enabled(16))
-        set_dword(HKEY_CURRENT_USER,
-                  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
-                  "VKMToggleRecording", 0, "Recording shortcut off");
-    if (enabled(17))
-        set_dword(HKEY_CURRENT_USER,
-                  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
-                  "VKMSaveHistoricalVideo", 0, "Replay shortcut off");
-    if (enabled(18))
-        set_dword(HKEY_CURRENT_USER,
-                  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
-                  "VKMToggleGameBar", 0, "Game Bar shortcut off");
-    optimize_desktop_effects();
-    if (enabled(40))
-        optimize_accessibility_hotkeys();
-    optimize_input_tuning();
-    optimize_advanced_session();
-    if (enabled(67)) {
-        if (!game_path.empty() && !game_already_active)
-            pause_service("SysMain", 67);
+    if (any_enabled(POWER_TWEAKS))
+    {
+        if (begin_session_power_plan())
+        {
+            for (size_t index : POWER_TWEAKS)
+            {
+                apply_power_tweak(index);
+            }
+        }
+        else if (_recovery_failed)
+        {
+            return abandon(_restoration_status);
+        }
         else
-            set_status(67, TweakStatus::Skipped);
+        {
+            for (size_t index : POWER_TWEAKS)
+            {
+                set_status(index, TweakStatus::Failed);
+            }
+            _failed.push_back("Temporary power plan unavailable");
+        }
     }
-    tune_background_io();
-    run_adaptive_guards();
+    apply_sleep_request();
+    for (size_t index : REGISTRY_TWEAKS)
+    {
+        apply_registry_tweak(index);
+    }
+    optimize_desktop_effects();
+    apply_input_tweaks();
+    request_timer_resolution();
+    if (enabled(58))
+    {
+        pause_service("WSearch", 58);
+    }
+    if (enabled(59))
+    {
+        pause_service("BITS", 59);
+        pause_service("DoSvc", 59);
+    }
+    if (enabled(67) && !game_path.empty() && !game_running)
+    {
+        pause_service("SysMain", 67);
+    }
 
     if (!is_admin())
+    {
         _failed.push_back("Administrator rights required for system tweaks");
+    }
+    if (shutting_down)
+    {
+        return abandon("Nebula is closing");
+    }
+    if (game_path.empty())
+    {
+        scan_background_processes();
+    }
+    else if (!launch_game(game_path, launch_if_missing))
+    {
+        return abandon(_last_error);
+    }
+    remember_session();
+    return true;
+}
 
-    _is_optimized = true;
-    if (!game_path.empty() && !launch_game(game_path, launch_if_missing)) {
-        const std::string launch_error = _last_error;
-        restore();
-        _last_error = launch_error;
+void Optimizer::apply_sleep_request()
+{
+    if (!enabled(1))
+    {
+        return;
+    }
+    _power_request_active = SetThreadExecutionState(
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) != 0;
+    record(_power_request_active, 1, "Sleep paused during session");
+}
+
+void Optimizer::apply_input_tweaks()
+{
+    if (enabled(40))
+    {
+        optimize_accessibility_hotkeys();
+    }
+    optimize_input_tuning();
+    optimize_filterkeys_delay();
+}
+
+DWORD Optimizer::tweak_value(size_t index) const
+{
+    switch (index)
+    {
+    case 7: return _mmcss_reserve_percent;
+    case 23: return _cpu_epp_percent;
+    case 37: return _core_parking_percent;
+    case 41: return _filter_repeat_ms;
+    case 44: return _cpu_minimum_percent;
+    default: return 0;
+    }
+}
+
+void Optimizer::remember_session()
+{
+    for (size_t index = 0; index < TWEAK_COUNT; ++index)
+    {
+        _session_enabled[index] = enabled(index);
+        _session_values[index] = tweak_value(index);
+    }
+}
+
+bool Optimizer::refresh_session(const std::string& game_path)
+{
+    const std::lock_guard<std::recursive_mutex> lock(_state_mutex);
+    if (shutting_down || recovery_blocked())
+    {
         return false;
     }
-    return true;
+    if (!_is_optimized)
+    {
+        return optimize(game_path, false);
+    }
+    std::array<bool, TWEAK_COUNT> changed{};
+    for (size_t index = 0; index < TWEAK_COUNT; ++index)
+    {
+        changed[index] = _session_enabled[index] != enabled(index) ||
+                         _session_values[index] != tweak_value(index);
+    }
+    const auto any_changed = [&changed](const std::vector<size_t>& group)
+    {
+        return std::any_of(group.begin(), group.end(),
+            [&changed](size_t index)
+            {
+                return changed[index];
+            });
+    };
+    const auto reset_group = [this](const std::vector<size_t>& group)
+    {
+        for (size_t index : group)
+        {
+            reset_status(index);
+        }
+    };
+    bool okay = true;
+    const auto undone = [this, &okay](size_t index, bool success)
+    {
+        if (!success)
+        {
+            _tweak_status[index] = TweakStatus::RestoreIncomplete;
+            okay = false;
+        }
+        return success;
+    };
+
+    if (changed[1])
+    {
+        SetThreadExecutionState(ES_CONTINUOUS);
+        _power_request_active = false;
+        reset_status(1);
+        apply_sleep_request();
+    }
+    for (size_t index : REGISTRY_TWEAKS)
+    {
+        if (changed[index])
+        {
+            reset_status(index);
+            if (undone(index, restore_registry(index)))
+            {
+                apply_registry_tweak(index);
+            }
+        }
+    }
+    if (changed[12])
+    {
+        reset_status(12);
+        if (undone(12, restore_registry(12)))
+        {
+            apply_gpu_preference();
+        }
+    }
+    if (any_changed(POWER_TWEAKS))
+    {
+        okay = refresh_power(changed) && okay;
+    }
+    if (any_changed(INPUT_TWEAKS))
+    {
+        reset_group(INPUT_TWEAKS);
+        const bool input = restore_input_tuning();
+        if (restore_accessibility_hotkeys() && input)
+        {
+            apply_input_tweaks();
+        }
+        else
+        {
+            okay = false;
+        }
+    }
+    if (any_changed(DESKTOP_TWEAKS))
+    {
+        reset_group(DESKTOP_TWEAKS);
+        if (restore_desktop_effects())
+        {
+            optimize_desktop_effects();
+        }
+        else
+        {
+            okay = false;
+        }
+    }
+    if (changed[57])
+    {
+        reset_status(57);
+        release_timer_resolution();
+        request_timer_resolution();
+    }
+    if (_game_process && any_changed(GAME_TWEAKS))
+    {
+        restore_processes(ProcessGroup::Game);
+        reset_group(GAME_TWEAKS);
+        tune_game_process(_game_pid);
+    }
+    if (any_changed(BACKGROUND_TWEAKS))
+    {
+        restore_processes(ProcessGroup::Background);
+        reset_group(BACKGROUND_TWEAKS);
+        scan_background_processes();
+    }
+    // Adapter, display and services are only changed around a launch. Turning
+    // one off now is honoured when the session ends; turning it on, next time.
+    for (size_t index : LAUNCH_TWEAKS)
+    {
+        if (!changed[index])
+        {
+            continue;
+        }
+        if (index == 45 && !enabled(45) && !undone(45, restore_dns()))
+        {
+            continue;
+        }
+        const bool still_applied = enabled(index) && launch_tweak_active(index);
+        reset_status(index);
+        set_status(index, still_applied ? TweakStatus::Applied :
+                                          TweakStatus::Skipped);
+    }
+    remember_session();
+    return save_journal() && okay;
+}
+
+bool Optimizer::refresh_power(const std::array<bool, TWEAK_COUNT>& changed)
+{
+    for (size_t index : POWER_TWEAKS)
+    {
+        if (changed[index])
+        {
+            reset_status(index);
+        }
+    }
+    if (!any_enabled(POWER_TWEAKS))
+    {
+        const bool restored = restore_session_power_plan();
+        if (restored)
+        {
+            _power_settings.clear();
+        }
+        return restored;
+    }
+    bool okay = true;
+    bool ready = !_session_power_plan_guid.empty();
+    if (!ready)
+    {
+        save_power_plan(_saved_power_plan_guid, sizeof(_saved_power_plan_guid));
+        ready = begin_session_power_plan();
+    }
+    else if (changed[0])
+    {
+        set_status(0, TweakStatus::Applied);
+    }
+    for (size_t index : POWER_TWEAKS)
+    {
+        if (!changed[index])
+        {
+            continue;
+        }
+        if (!ready)
+        {
+            set_status(index, TweakStatus::Failed);
+        }
+        else if (restore_ac_power_settings(index))
+        {
+            apply_power_tweak(index);
+        }
+        else
+        {
+            _tweak_status[index] = TweakStatus::RestoreIncomplete;
+            okay = false;
+        }
+    }
+    return ready && okay;
+}
+
+bool Optimizer::launch_tweak_active(size_t index) const
+{
+    if (index == 28)
+    {
+        return !_display_state.device.empty();
+    }
+    if (index == 45)
+    {
+        return _dns_state.touched;
+    }
+    if (index == 58 || index == 59 || index == 67)
+    {
+        return std::any_of(_service_states.begin(), _service_states.end(),
+            [index](const ServiceState& entry)
+            {
+                return entry.name == (index == 58 ? "WSearch" :
+                                      index == 67 ? "SysMain" : "BITS") ||
+                       (index == 59 && entry.name == "DoSvc");
+            });
+    }
+    return std::any_of(_registry_state.begin(), _registry_state.end(),
+        [index](const RegistryState& entry)
+        {
+            return entry.tweak == index;
+        });
 }
 
 void Optimizer::restore()
 {
     const std::lock_guard<std::recursive_mutex> lock(_state_mutex);
     if (!_is_optimized)
+    {
         return;
-
-    if (_game_process) {
+    }
+    if (_game_process)
+    {
         CloseHandle(_game_process);
         _game_process = nullptr;
-        _game_pid = 0;
     }
+    _game_pid = 0;
     _waiting_for_game = false;
     _target_game_path.clear();
-    _adaptive_samples.clear();
     release_timer_resolution();
-    bool restored = restore_desktop_effects();
-    restored = restore_input_tuning() && restored;
-    restored = restore_accessibility_hotkeys() && restored;
-    restored = restore_advanced_processes() && restored;
-    restored = restore_services() && restored;
-    restored = restore_background_processes() && restored;
-    restored = restore_registry() && restored;
-    restored = restore_network() && restored;
-    if (_session_power_plan_guid.empty())
-        restored = restore_ac_power_settings() && restored;
-    else
-        _power_settings.clear();
-    restored = restore_display() && restored;
-    if (!_session_power_plan_guid.empty())
-        restored = restore_session_power_plan() && restored;
-    else if (_saved_power_plan_guid[0])
-        restored = set_power_plan(_saved_power_plan_guid) && restored;
-    if (_power_request_active) {
+    if (_power_request_active)
+    {
         SetThreadExecutionState(ES_CONTINUOUS);
         _power_request_active = false;
     }
-    if (_saved_tweaks && _saved_tweaks->has_baseline())
-        restored = _saved_tweaks->restore_baseline(_baseline_game_path) && restored;
-    _baseline_game_path.clear();
-    _restoration_succeeded = restored && !_journal_path.empty() &&
-                             DeleteFileA(_journal_path.c_str());
-    if (_restoration_succeeded)
-        _restoration_status = "Settings restored";
-    else {
-        _restoration_status = "Restore incomplete - recovery log kept";
-        _recovery_failed = true;
-    }
+    settle_journal(restore_session_state(), "Settings restored");
     _is_optimized = false;
 }
 
-bool Optimizer::refresh_session(const std::string& game_path)
+// Puts back everything the journal knows about. A value changed since by the
+// user or Windows counts as settled. Returns false only on a real failure.
+bool Optimizer::restore_session_state()
+{
+    bool okay = restore_desktop_effects();
+    okay = restore_input_tuning() && okay;
+    okay = restore_accessibility_hotkeys() && okay;
+    restore_processes(ProcessGroup::All);
+    okay = restore_services() && okay;
+    okay = restore_registry(TWEAK_COUNT) && okay;
+    okay = restore_network() && okay;
+    if (_session_power_plan_guid.empty())
+    {
+        okay = restore_ac_power_settings(TWEAK_COUNT) && okay;
+    }
+    else if (restore_session_power_plan())
+    {
+        _power_settings.clear(); // They only existed on the deleted copy.
+    }
+    else
+    {
+        okay = false;
+    }
+    return restore_display() && okay;
+}
+
+size_t Optimizer::unrestored_count() const
+{
+    return _registry_state.size() + _background_state.size() +
+        _advanced_processes.size() + _power_settings.size() +
+        _service_states.size() + (_display_state.device.empty() ? 0 : 1) +
+        (_session_power_plan_guid.empty() ? 0 : 1) +
+        (_dns_state.touched ? 1 : 0) + (_network_restart_needed ? 1 : 0) +
+        (_accessibility_state.filter_touched ? 1 : 0) +
+        (_accessibility_state.sticky_touched ? 1 : 0) +
+        (_accessibility_state.toggle_touched ? 1 : 0) +
+        (_input_tuning_state.filter_touched ? 1 : 0) +
+        (_input_tuning_state.delay_touched ? 1 : 0) +
+        (_input_tuning_state.speed_touched ? 1 : 0) +
+        (_desktop_state.animations_touched ? 1 : 0) +
+        (_desktop_state.slideshow_touched ? 1 : 0);
+}
+
+bool Optimizer::has_unrestored_state() const
+{
+    return unrestored_count() != 0;
+}
+
+// Deletes the journal when nothing is left, otherwise rewrites it with only the
+// entries that still have to be undone.
+void Optimizer::settle_journal(bool okay, const char* done)
+{
+    const bool complete = !has_unrestored_state();
+    if (complete)
+    {
+        okay = NebulaStorage::remove(_journal_path);
+        _baseline_game_path.clear();
+    }
+    else
+    {
+        save_journal();
+    }
+    _restoration_succeeded = okay;
+    _recovery_failed = !okay;
+    _restoration_status = !okay ? "Restore incomplete - recovery log kept" :
+        _network_restart_needed ? "Settings restored - network card waits for game exit" :
+        done;
+}
+
+// Finishes what had to wait for the end of the game. Returns true when there is
+// no reason to try again soon.
+bool Optimizer::settle_deferred()
 {
     const std::lock_guard<std::recursive_mutex> lock(_state_mutex);
-    restore();
-    return !recovery_blocked() && optimize(game_path, false);
+    if (_is_optimized || _recovery_failed || !has_unrestored_state())
+    {
+        return true;
+    }
+    if (!NebulaStorage::exists(_journal_path))
+    {
+        clear_session_state(); // Another Nebula finished the job.
+        return true;
+    }
+    if (GameProcess::in_use(_baseline_game_path))
+    {
+        return false;
+    }
+    const size_t before = unrestored_count();
+    restore_processes(ProcessGroup::All);
+    const bool okay = restore_network();
+    if (!okay || unrestored_count() != before)
+    {
+        settle_journal(okay, "Settings restored");
+    }
+    return true;
+}
+
+void Optimizer::clear_session_state()
+{
+    _registry_state.clear();
+    _background_state.clear();
+    _advanced_processes.clear();
+    _power_settings.clear();
+    _service_states.clear();
+    _display_state = {};
+    _accessibility_state = {};
+    _input_tuning_state = {};
+    _desktop_state = {};
+    _dns_state = {};
+    _network_restart_needed = false;
+    _network_device_instance.clear();
+    _session_power_plan_guid.clear();
+    _baseline_game_path.clear();
+}
+
+void Optimizer::begin_shutdown()
+{
+    shutting_down = true;
 }
 
 bool Optimizer::is_optimized() const { return _is_optimized; }
@@ -4324,75 +4535,92 @@ bool Optimizer::retry_recovery()
 {
     const std::lock_guard<std::recursive_mutex> lock(_state_mutex);
     if (_is_optimized)
+    {
         return false;
-    if (GetFileAttributesA(_journal_path.c_str()) != INVALID_FILE_ATTRIBUTES)
-        recover_journal();
-    else
-        _recovery_failed = false;
-    if (!_recovery_failed && _saved_tweaks && !_saved_tweaks->recover()) {
+    }
+    _recovery_failed = false;
+    recover_journal();
+    if (_saved_tweaks && !_saved_tweaks->recover())
+    {
         _recovery_failed = true;
         _restoration_status = _saved_tweaks->error();
     }
     return !_recovery_failed;
 }
-bool Optimizer::is_game_active(const std::string& game_path) const
+bool Optimizer::is_game_active(const std::string& game_path)
 {
-    if (game_path.empty())
-        return false;
-    return running_game_pid(target_game_path(game_path)) != 0;
+    settle_deferred();
+    return GameProcess::find(GameProcess::target_path(game_path)) != 0;
+}
+
+// Attached, or alive by path or by name when no path is configured.
+bool Optimizer::is_game_running_now() const
+{
+    return _game_process ? WaitForSingleObject(_game_process, 0) == WAIT_TIMEOUT :
+                           GameProcess::in_use(_baseline_game_path);
 }
 
 bool Optimizer::find_target_process()
 {
-    const DWORD pid = running_game_pid(_target_game_path);
-    if (!pid)
-        return false;
-    HANDLE candidate = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-                                   FALSE, pid);
+    const DWORD pid = GameProcess::find(_target_game_path);
+    HANDLE candidate = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+                                         SYNCHRONIZE, FALSE, pid) : nullptr;
     if (!candidate)
+    {
         return false;
+    }
     if (_game_process)
+    {
         CloseHandle(_game_process);
+    }
     _game_process = candidate;
     _game_pid = pid;
     _waiting_for_game = false;
-    if (enabled(28) && !_display_refresh_checked)
-        optimize_display_refresh(pid);
-
-    HANDLE tune = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-                              PROCESS_SET_INFORMATION | SYNCHRONIZE, FALSE, pid);
-    const bool tracked = tune && track_process_for_restore(tune, pid);
-    tune_game_process(tune, tracked);
-    tune_advanced_game_process(tune, pid);
-    if (tune)
-        CloseHandle(tune);
-    run_adaptive_guards();
+    tune_game_process(pid);
+    scan_background_processes();
     return true;
 }
 
 bool Optimizer::is_game_running()
 {
     const std::lock_guard<std::recursive_mutex> lock(_state_mutex);
-    if (_waiting_for_game) {
-        if (find_target_process())
-            return true;
-        return GetTickCount64() - _launch_started < 120000;
-    }
-    if (!_game_process)
-        return false;
-    DWORD exit_code = 0;
-    const bool running = GetExitCodeProcess(_game_process, &exit_code) &&
-                         exit_code == STILL_ACTIVE;
     const ULONGLONG now = GetTickCount64();
-    if (running && now - _last_helper_scan >= 60000) {
-        _last_helper_scan = GetTickCount64();
-        throttle_background_processes();
-        tune_background_io();
-        run_adaptive_guards();
+    if (_waiting_for_game)
+    {
+        if (find_target_process())
+        {
+            return true;
+        }
+        // A game update can take many minutes. Keep waiting while the launcher
+        // is clearly moving data, but never longer than half an hour.
+        if (now - _launch_sampled >= 10000)
+        {
+            const ULONGLONG bytes = epic_io_bytes();
+            if (bytes > _launch_io_bytes + 5 * 1024 * 1024)
+            {
+                _launch_activity = now;
+            }
+            _launch_io_bytes = bytes;
+            _launch_sampled = now;
+        }
+        return now - _launch_activity < 120000 && now - _launch_started < 1800000;
     }
-    if (running && enabled(28) && !_display_refresh_checked)
-        optimize_display_refresh(_game_pid);
-    return running;
+    if (!_game_process || WaitForSingleObject(_game_process, 0) != WAIT_TIMEOUT)
+    {
+        return false;
+    }
+    // Never compete with the game: helpers that started later are handled when
+    // the player is on another window.
+    if (now - _last_helper_scan >= 300000)
+    {
+        DWORD foreground = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+        if (foreground != _game_pid)
+        {
+            scan_background_processes();
+        }
+    }
+    return true;
 }
 
 bool Optimizer::is_waiting_for_game() const { return _waiting_for_game; }

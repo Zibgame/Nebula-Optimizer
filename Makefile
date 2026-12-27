@@ -18,7 +18,7 @@ CXXFLAGS = -Wall -Wextra -Werror -std=c++17 -MMD -MP \
 LDFLAGS = -static -static-libgcc -static-libstdc++ \
 	-Wl,--dynamicbase,--nxcompat,--high-entropy-va \
 	-lwinmm -lpdh -ladvapi32 -lshell32 -lpsapi -lpowrprof -lole32 -loleaut32 \
-	-luuid -ltdh -liphlpapi -lws2_32 -lcfgmgr32
+	-luuid -ltdh -liphlpapi -lws2_32 -lcfgmgr32 -lgdi32
 
 ICON = src/image/icon/other.ico
 MANIFEST = nebula_optimizer.manifest
@@ -64,48 +64,16 @@ fclean: clean
 
 re: fclean all
 
-test-preferences:
-	$(CXX) $(CXXFLAGS) tests/test_preferences.cpp src/optimizer/optimizer.cpp src/optimizer/saved_tweaks.cpp \
-		$(LDFLAGS) -o obj/test_preferences.exe
-	obj/test_preferences.exe
-	@for i in 1 2 3 4 5; do rm -f obj/test_preferences.exe && break; sleep 1; done
+TEST_OBJ = $(filter-out $(OBJ_DIR)/main.o,$(OBJ))
+TEST_EXE = $(patsubst tests/%.cpp,$(OBJ_DIR)/tests/%.exe,$(wildcard tests/*.cpp))
+-include $(TEST_EXE:.exe=.d)
 
-test-navigation:
-	$(CXX) $(CXXFLAGS) tests/test_navigation.cpp src/optimizer/optimizer.cpp src/optimizer/saved_tweaks.cpp \
-		$(LDFLAGS) -o obj/test_navigation.exe
-	obj/test_navigation.exe
-	@for i in 1 2 3 4 5; do rm -f obj/test_navigation.exe && break; sleep 1; done
+$(OBJ_DIR)/tests/%.exe: tests/%.cpp $(TEST_OBJ)
+	@mkdir -p "$(@D)"
+	$(CXX) $(CXXFLAGS) $< $(TEST_OBJ) $(LDFLAGS) -o $@
 
-test-saved-scan:
-	$(CXX) $(CXXFLAGS) tests/test_saved_scan.cpp src/optimizer/saved_tweaks.cpp \
-		$(LDFLAGS) -o obj/test_saved_scan.exe
-	obj/test_saved_scan.exe
-	@for i in 1 2 3 4 5; do rm -f obj/test_saved_scan.exe && break; sleep 1; done
+# Tests use temporary folders and never apply a Windows setting.
+test: $(TEST_EXE)
+	@for item in $(TEST_EXE); do "$$item" > /dev/null || { echo "FAILED: $$item"; exit 1; }; echo "ok: $$item"; done
 
-test-tui-view:
-	$(CXX) $(CXXFLAGS) tests/test_tui_view.cpp $(LDFLAGS) -o obj/test_tui_view.exe
-	obj/test_tui_view.exe
-	@for i in 1 2 3 4 5; do rm -f obj/test_tui_view.exe && break; sleep 1; done
-
-test-background-apps:
-	$(CXX) $(CXXFLAGS) tests/test_background_apps.cpp src/ui/background_apps.cpp \
-		$(LDFLAGS) -o obj/test_background_apps.exe
-	obj/test_background_apps.exe
-	@for i in 1 2 3 4 5; do rm -f obj/test_background_apps.exe && break; sleep 1; done
-
-test-presentmon:
-	$(CXX) $(CXXFLAGS) tests/test_presentmon_metrics.cpp $(LDFLAGS) -o obj/test_presentmon_metrics.exe
-	obj/test_presentmon_metrics.exe
-	@for i in 1 2 3 4 5; do rm -f obj/test_presentmon_metrics.exe && break; sleep 1; done
-
-test-power-qos:
-	$(CXX) $(CXXFLAGS) tests/test_power_qos.cpp $(LDFLAGS) -o obj/test_power_qos.exe
-	obj/test_power_qos.exe
-	@for i in 1 2 3 4 5; do rm -f obj/test_power_qos.exe && break; sleep 1; done
-
-test-catalog:
-	$(CXX) $(CXXFLAGS) tests/test_catalog.cpp $(LDFLAGS) -o obj/test_catalog.exe
-	obj/test_catalog.exe
-	@for i in 1 2 3 4 5; do rm -f obj/test_catalog.exe && break; sleep 1; done
-
-.PHONY: all hash stop-nebula clean fclean re test-preferences test-navigation test-saved-scan test-tui-view test-background-apps test-presentmon test-power-qos test-catalog
+.PHONY: all hash stop-nebula clean fclean re test

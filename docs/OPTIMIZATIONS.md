@@ -1,6 +1,6 @@
 # Nebula optimization policy
 
-Nebula exposes 75 stable tweak identifiers. It applies reversible session
+Nebula exposes 78 stable tweak identifiers. It applies reversible session
 tweaks immediately before a game starts and restores exact prior values when
 the session ends. It deliberately does not copy source code from other
 optimizers and never changes mouse settings or Fortnite configuration files.
@@ -17,8 +17,12 @@ optimizers and never changes mouse settings or Fortnite configuration files.
   Realtime are forbidden because they can starve audio, network and storage
   workers while the CPU is saturated.
 - Session guards immediately lower recognized hidden background helpers. They
-  exclude protected, visible and actively audible processes, and discover new
-  helpers only every 60 seconds.
+  exclude visible and audible processes. A browser is left alone as a whole when
+  any of its windows is visible or any tab plays sound. The process list is read
+  once when the game is found, then at most every 5 minutes and only while
+  another window is in front.
+- The game is opened with write access once, only if something must change, and
+  the handle is closed at once. A refusal by the anti-cheat is shown, not retried.
 - Hidden Nebula uses Below Normal priority and EcoQoS. It performs no TUI
   rendering and never runs the diagnostic trace during a normal session.
 
@@ -29,12 +33,27 @@ optimizers and never changes mouse settings or Fortnite configuration files.
 - Hidden browser, maintenance-worker and Game Bar process QoS guards.
 - SysMain pause before Nebula launches the game, with exact service-state
   restore. It is skipped when attaching to an already running game.
-- The timer tweak queries Windows and requests the smallest interval actually
-  supported by the machine instead of assuming a fixed 0.5 ms value.
+- The timer tweak is skipped unless `GlobalTimerResolutionRequests=1`: since
+  Windows 10 2004 a request only affects the process that makes it, so it would
+  not reach the game.
 - Desktop slideshow, UI animation and transparency controls.
 - AHCI link-active, NVMe zero-transition-tolerance and disk-idle settings on
   the temporary AC power plan.
 - Driver-enumerated low Wi-Fi roaming aggressiveness before launch only.
+
+## Added in catalog version 6 (75-77)
+
+- **FilterKeys delay off** (off by default): if FilterKeys is on, Windows waits
+  before accepting each key. This turns it off for the session only.
+- **Windowed games: flip model** (off by default): adds
+  `SwapEffectUpgradeEnable=1` for DX10/11 windowed games. It does nothing for
+  exclusive full screen or DX12.
+- **Stop sending updates to other PCs** (on): Delivery Optimization uploads stop
+  during the session, unless a policy already exists.
+- Fastest DNS is now off by default. It speeds up name lookups, not in-game ping.
+
+A live toggle applies or undoes only the tweak that changed. Network adapter,
+display and service changes wait for the next launch.
 
 ## Applied in the current engine
 
@@ -48,14 +67,15 @@ optimizers and never changes mouse settings or Fortnite configuration files.
 - On AC power, request the documented aggressive CPU boost mode on the
   temporary plan. This can increase heat and remains fully reversible.
 - Offer core parking minimum at 100% for both processor classes as an
-  experimental, default-off option. Offer Wi-Fi maximum performance on AC and
+  experimental, default-off option. Values already at least as strong as the
+  target are kept. Offer Wi-Fi maximum performance on AC and
   USB selective suspend off as a default-off diagnostic option; skip missing
   power settings.
 - Offer a default-off accessibility-hotkey option: if FilterKeys, StickyKeys,
   or ToggleKeys is not in use, temporarily prevent its activation shortcut and
   restore the original structures after the session.
 - Offer a separate default-off FilterKeys fast-repeat preset through Windows' own
-  accessibility API. It never replaces an already-active custom FilterKeys setup.
+  accessibility API. It only affects keys that are held down. It never replaces an already-active custom FilterKeys setup.
   Keyboard repeat delay/rate are separate default-off session controls. Nebula
   never changes mouse acceleration, sensitivity, speed, or pointer curves.
   These keyboard controls affect Windows input behavior, not necessarily a game
@@ -65,18 +85,17 @@ optimizers and never changes mouse settings or Fortnite configuration files.
   it is not enabled by default.
 - If needed, re-enable the game's dynamic priority boosts and restore its
   previous memory priority to normal; both are skipped when already optimal.
-- Temporarily select the highest tested refresh rate at the primary display's
+- Before launch, select the highest tested refresh rate at the primary display's
   current resolution and color depth, then restore the previous mode.
 - Lower memory priority for eligible cloud-sync, indexing, Widgets, Phone Link,
   Adobe, and software-update helpers. Updater helpers can also receive lower
   CPU priority and EcoQoS. None of these settings stops the process or service.
-  A low-frequency scan includes helpers that start after the game session.
 - Prevent sleep and display blanking only while the optimization session exists.
 - Disable Game DVR, background capture, and the Game Bar startup panel for the
   session.
 - Enable Windows Game Mode, the supported foreground-game resource mechanism.
 - Set the selected executable to the Windows high-performance GPU preference.
-- Launch a directly configured game suspended, set High process priority,
+- Launch a directly configured game suspended, set Above Normal priority,
   disable execution-speed power throttling/EcoQoS, then resume it.
 - Tune MMCSS using valid documented values: disable multimedia network
   throttling, reserve 10% for low-priority work, and raise the Games task.

@@ -49,7 +49,7 @@ struct TweakDefinition {
           apply_all(automatic) {}
 };
 
-inline constexpr std::array<TweakDefinition, 75> TWEAK_CATALOG{{
+inline constexpr std::array<TweakDefinition, 78> TWEAK_CATALOG{{
     {"power_plan", "Temporary session power plan", "CPU & Power", true, false, false},
     {"prevent_sleep", "Prevent sleep while gaming", "CPU & Power", true, false, false},
     {"game_dvr", "Disable Game DVR", "Input & Capture", true, false, true},
@@ -93,11 +93,13 @@ inline constexpr std::array<TweakDefinition, 75> TWEAK_CATALOG{{
      EvidenceTier::Diagnostic, true, "USB latency troubleshooting only", "USB power policy",
      "Power setting readback", "Temporary power plan", false, false},
     {"accessibility_hotkeys", "Accessibility hotkeys off", "Input & Capture", false, true, true},
-    {"filterkeys_fast_repeat", "[Exp] FilterKeys fast repeat", "Input & Capture", false, true, true},
+    {"filterkeys_fast_repeat", "[Exp] Faster repeat, held keys only", "Input & Capture", false, true, true},
     {"keyboard_repeat_delay", "Shortest keyboard repeat delay", "Input & Capture", false, false, true},
     {"keyboard_repeat_speed", "Fastest keyboard repeat rate", "Input & Capture", false, false, true},
     {"ac_cpu_minimum_100", "[Exp] AC CPU minimum", "CPU & Power", false, true, true},
-    {"fastest_dns", "Fastest DNS for active adapter", "Network", true, false, true},
+    {"fastest_dns", "Fastest DNS for active adapter", "Network", false,
+     EvidenceTier::Conditional, true, "Active adapter", "No effect on in-game ping",
+     "DNS server readback", "DNS compare-and-swap", false, false},
     {"ethernet_rss", "Enable Ethernet RSS", "Network", true, false, true},
     {"nic_interrupt_moderation", "[Agg] Disable interrupt moderation", "Network", false, true, true},
     {"ethernet_rsc", "[Agg] Disable Ethernet RSC", "Network", false, true, true},
@@ -158,7 +160,17 @@ inline constexpr std::array<TweakDefinition, 75> TWEAK_CATALOG{{
      "Power setting readback", "Temporary power plan", false, true},
     {"wifi_low_roaming", "Wi-Fi roaming: Low", "Network", true,
      EvidenceTier::Conditional, true, "Wi-Fi driver roaming property", "Ethernet or VPN route",
-     "Driver property readback", "Registry compare-and-swap", true, true}
+     "Driver property readback", "Registry compare-and-swap", true, true},
+    {"filterkeys_delay_off", "FilterKeys delay off", "Input & Capture", false,
+     EvidenceTier::Conditional, false, "FilterKeys currently on", "FilterKeys fast repeat",
+     "SystemParametersInfo readback", "Exact SPI state restore", false, false},
+    {"windowed_flip_model", "Windowed games: flip model", "GPU & Display", false,
+     EvidenceTier::Conditional, true, "DX10/11 windowed games, Windows 11",
+     "None", "Registry readback", "Registry compare-and-swap", false, false},
+    {"delivery_sharing_off", "Stop sending updates to other PCs", "Network", true,
+     EvidenceTier::Conditional, true, "No Delivery Optimization policy set",
+     "Existing policy is kept", "Registry readback", "Registry compare-and-swap",
+     false, true}
 }};
 
 inline constexpr std::size_t TWEAK_COUNT = TWEAK_CATALOG.size();

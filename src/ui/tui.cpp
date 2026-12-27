@@ -1,22 +1,23 @@
 #include "tui.hpp"
-#include "presentmon_metrics.hpp"
-#include "tui_colors.hpp"
-#include "tweak_navigation.hpp"
-#include "tui_view.hpp"
-#include "impact_estimate.hpp"
+#include "gpu_monitor.hpp"
+#include "input_test.hpp"
 #include "json.hpp"
+#include "latency_check.hpp"
+#include "presentmon_metrics.hpp"
+#include "tui_render.hpp"
+#include "tui_view.hpp"
+#include "tweak_navigation.hpp"
+#include "tweak_texts.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
-#include <conio.h>
-#include <filesystem>
-#include <fstream>
-#include <deque>
 #include <cmath>
 #include <cwchar>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iomanip>
-#include <iostream>
 #include <mutex>
 #include <psapi.h>
 #include <shellapi.h>
@@ -29,405 +30,352 @@
 
 namespace {
 
-int box_width = 68;
-int box_margin = 2;
-constexpr const char* TWEAK_CATEGORIES[] = {
+using Render::ListItem;
+using Render::ListView;
+using Render::Tone;
+
+constexpr const char* TWEAK_CATEGORIES[] =
+{
     "CPU & Power", "GPU & Display", "Memory", "Background",
     "Input & Capture", "Network", "Storage", "Saved"
 };
-constexpr const char* TWEAK_TABS[] = {
-    "CPU", "GPU", "RAM", "Apps", "Input", "Net", "Disk", "Saved"
+constexpr const char* TWEAK_TABS[] =
+{
+    "CPU", "GPU", "RAM", "Apps", "Clics", "Réseau", "Disque", "Gardés"
 };
+constexpr size_t APPS_TAB = 3;
+constexpr size_t SAVED_TAB = std::size(TWEAK_TABS) - 1;
 constexpr size_t CLOSE_APPS_ROW = static_cast<size_t>(-1);
-
-enum class MenuKey { None, Up, Down, Left, Right, Select, Back };
-enum class SessionAction { ApplyAll, Save, Reapply, Capture, Benchmark, Tray, Stop };
 
 constexpr GUID NEBULA_SYSTEM_TRACE_GUID = {0x9e814aad, 0x3204, 0x11d2,
     {0x9a,0x82,0x00,0x60,0x08,0xa8,0x69,0x39}};
 
-void wait_for_menu_key(DWORD timeout)
+Tui* current_tui = nullptr;
+
+struct InputEvent
 {
-    if (_kbhit()) return;
-    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
-    if (!input || input == INVALID_HANDLE_VALUE) {
-        Sleep(timeout);
-        return;
-    }
-    for (int index = 0; index < 32; ++index) {
-        INPUT_RECORD event{};
-        DWORD available = 0;
-        if (!PeekConsoleInputA(input, &event, 1, &available) || !available)
-            break;
-        if (event.EventType == KEY_EVENT && event.Event.KeyEvent.bKeyDown)
-            return;
-        DWORD consumed = 0;
-        if (!ReadConsoleInputA(input, &event, 1, &consumed) || !consumed)
-            break;
-    }
-    if (!_kbhit() && WaitForSingleObject(input, timeout) == WAIT_FAILED)
-        Sleep(timeout);
-}
-
-class MenuCursorGuard {
-public:
-    MenuCursorGuard() : _output(GetStdHandle(STD_OUTPUT_HANDLE))
-    {
-        if (_output == INVALID_HANDLE_VALUE ||
-            !GetConsoleCursorInfo(_output, &_original)) return;
-        CONSOLE_CURSOR_INFO hidden = _original;
-        hidden.bVisible = FALSE;
-        _active = SetConsoleCursorInfo(_output, &hidden);
-    }
-
-    ~MenuCursorGuard()
-    {
-        if (_active) SetConsoleCursorInfo(_output, &_original);
-    }
-
-private:
-    HANDLE _output;
-    CONSOLE_CURSOR_INFO _original{};
-    bool _active = false;
+    enum class Kind { Key, Click };
+    Kind kind = Kind::Key;
+    WORD key = 0;
+    wchar_t character = 0;
+    COORD position{0, 0};
 };
 
-const char* action_label(SessionAction action, bool saved = false)
+// Reads the next key press or left click without blocking. Everything else in
+// the queue (mouse moves, key releases, focus changes) is dropped.
+bool next_input(InputEvent& result)
 {
-    switch (action) {
-    case SessionAction::ApplyAll: return "Apply All";
-    case SessionAction::Save: return saved ? "Unsave" : "Save";
-    case SessionAction::Reapply: return "Reapply";
-    case SessionAction::Capture: return "Capture";
-    case SessionAction::Benchmark: return "A/B test";
-    case SessionAction::Tray: return "Tray";
-    case SessionAction::Stop: return "Stop";
-    }
-    return "";
-}
-
-MenuKey read_menu_key()
-{
-    const int key = _getch();
-    if (key == 0 || key == 224) {
-        switch (_getch()) {
-        case 72: return MenuKey::Up;
-        case 80: return MenuKey::Down;
-        case 75: return MenuKey::Left;
-        case 77: return MenuKey::Right;
-        default: return MenuKey::None;
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD waiting = 0;
+    while (GetNumberOfConsoleInputEvents(input, &waiting) && waiting)
+    {
+        INPUT_RECORD record{};
+        DWORD read = 0;
+        if (!ReadConsoleInputW(input, &record, 1, &read) || !read)
+        {
+            return false;
         }
-    }
-    switch (key) {
-    case 'j': case 'J': return MenuKey::Down;
-    case 'k': case 'K': return MenuKey::Up;
-    case 'h': case 'H': return MenuKey::Left;
-    case 'l': case 'L': return MenuKey::Right;
-    case 13: return MenuKey::Select;
-    case 27: case 8: return MenuKey::Back;
-    default: return MenuKey::None;
-    }
-}
-
-bool confirm_display_mode()
-{
-    bool keep = false;
-    const ULONGLONG deadline = GetTickCount64() + 15000;
-    while (GetTickCount64() < deadline) {
-        const auto seconds = (deadline - GetTickCount64() + 999) / 1000;
-        std::cout << "\r\033[2KKeep display mode? " <<
-            (keep ? " Revert  > Keep" : "> Revert    Keep") <<
-            "  " << seconds << "s  [Enter]" << std::flush;
-        if (_kbhit()) {
-            const MenuKey key = read_menu_key();
-            if (key == MenuKey::Right || key == MenuKey::Down) keep = true;
-            if (key == MenuKey::Left || key == MenuKey::Up) keep = false;
-            if (key == MenuKey::Select) return keep;
-            if (key == MenuKey::Back) return false;
+        if (record.EventType == KEY_EVENT && record.Event.KeyEvent.bKeyDown)
+        {
+            result.kind = InputEvent::Kind::Key;
+            result.key = record.Event.KeyEvent.wVirtualKeyCode;
+            result.character = static_cast<wchar_t>(
+                std::towlower(record.Event.KeyEvent.uChar.UnicodeChar));
+            return true;
         }
-        wait_for_menu_key(50);
+        if (record.EventType == MOUSE_EVENT && record.Event.MouseEvent.dwEventFlags == 0 &&
+            (record.Event.MouseEvent.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED))
+        {
+            result.kind = InputEvent::Kind::Click;
+            result.position = record.Event.MouseEvent.dwMousePosition;
+            return true;
+        }
     }
     return false;
 }
-std::ostream* frame_output = &std::cout;
-size_t frame_line = 0;
 
-class BusyIndicator {
-public:
-    BusyIndicator(HANDLE output, SHORT x, SHORT y, std::string label)
-        : _output(output), _position{x,y}, _label(std::move(label)),
-          _thread([this] { run(); }) {}
-    ~BusyIndicator() {
-        _stop.store(true);
-        if (_thread.joinable()) _thread.join();
-    }
-    BusyIndicator(const BusyIndicator&) = delete;
-    BusyIndicator& operator=(const BusyIndicator&) = delete;
-private:
-    void run() {
-        constexpr char frames[] = {'|','/','-','\\'};
-        size_t frame = 0;
-        while (!_stop.load()) {
-            const std::string text = _label + " " + frames[frame++ % 4] + "   ";
-            DWORD written = 0;
-            WriteConsoleOutputCharacterA(_output, text.c_str(),
-                                         static_cast<DWORD>(text.size()),
-                                         _position, &written);
-            Sleep(80);
-        }
-    }
-    HANDLE _output;
-    COORD _position;
-    std::string _label;
-    std::atomic<bool> _stop{false};
-    std::thread _thread;
-};
-
-const char* view_label(ViewState state)
+void drop_queued_input()
 {
-    switch (state) {
-    case ViewState::Applied: return "Applied";
-    case ViewState::NotApplied: return "Not applied";
-    case ViewState::Failed: return "Failed";
-    }
-    return "Not applied";
+    FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
 }
 
-const char* view_color(ViewState state)
+// Sleeps until one of the handles is signalled or the time is over.
+void wait_for_any(std::vector<HANDLE> handles, DWORD timeout)
 {
-    switch (state) {
-    case ViewState::Applied: return LIGHT_GREEN;
-    case ViewState::NotApplied: return LIGHT_YELLOW;
-    case ViewState::Failed: return LIGHT_RED;
+    handles.erase(std::remove_if(handles.begin(), handles.end(), [](HANDLE handle)
+    {
+        return !handle || handle == INVALID_HANDLE_VALUE;
+    }), handles.end());
+    if (handles.empty() || WaitForMultipleObjects(static_cast<DWORD>(handles.size()),
+            handles.data(), FALSE, timeout) == WAIT_FAILED)
+    {
+        Sleep((std::min)(timeout, DWORD{1000}));
     }
-    return WHITE;
 }
 
-void update_layout()
+COORD console_size()
 {
-    CONSOLE_SCREEN_BUFFER_INFO screen{};
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info))
+    {
+        return {100, 30};
+    }
+    return {static_cast<SHORT>(info.srWindow.Right - info.srWindow.Left + 1),
+            static_cast<SHORT>(info.srWindow.Bottom - info.srWindow.Top + 1)};
+}
+
+void write_console(const std::string& bytes)
+{
     const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (output != INVALID_HANDLE_VALUE &&
-        GetConsoleScreenBufferInfo(output, &screen)) {
-        const int columns=screen.srWindow.Right-screen.srWindow.Left+1;
-        box_width=left_card_width(columns);
-        box_margin=2;
+    size_t offset = 0;
+    while (offset < bytes.size())
+    {
+        DWORD written = 0;
+        if (!WriteFile(output, bytes.data() + offset,
+                       static_cast<DWORD>(bytes.size() - offset), &written, nullptr) ||
+            !written)
+        {
+            return;
+        }
+        offset += written;
     }
 }
 
-std::string repeat(const char* glyph, int count)
+// Windows Terminal gives console programs a stand-in window whose visibility
+// does not follow the real one.
+bool stand_in_window(HWND window)
 {
-    std::string result;
-    for (int i = 0; i < count; ++i)
-        result += glyph;
+    wchar_t name[64]{};
+    return window && GetClassNameW(window, name, 64) &&
+           std::wcscmp(name, L"PseudoConsoleWindow") == 0;
+}
+
+bool window_hidden()
+{
+    const HWND window = GetConsoleWindow();
+    if (!window || stand_in_window(window))
+    {
+        return false;
+    }
+    return !IsWindowVisible(window) || IsIconic(window);
+}
+
+bool process_in_front(DWORD pid)
+{
+    DWORD front = 0;
+    const HWND window = GetForegroundWindow();
+    return pid && window && GetWindowThreadProcessId(window, &front) && front == pid;
+}
+
+std::string narrow(const std::wstring& text)
+{
+    if (text.empty())
+    {
+        return {};
+    }
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.data(),
+        static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    std::string result(static_cast<size_t>((std::max)(0, bytes)), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        result.data(), bytes, nullptr, nullptr);
     return result;
 }
 
-void top_border(const char* color = LIGHT_PURPLE)
+std::string unquoted(std::string text)
 {
-    *frame_output << color << std::string(box_margin,' ') << "╭"
-                  << repeat("─", box_width) << "╮\n" << RESET;
-    ++frame_line;
-}
-
-void divider(const char* color = BRIGHT_BLACK)
-{
-    *frame_output << color << std::string(box_margin,' ') << "├"
-                  << repeat("─", box_width) << "┤\n" << RESET;
-    ++frame_line;
-}
-
-void bottom_border(const char* color = LIGHT_PURPLE)
-{
-    *frame_output << color << std::string(box_margin,' ') << "╰"
-                  << repeat("─", box_width) << "╯\n" << RESET;
-    ++frame_line;
-}
-
-size_t display_width(const std::string& text)
-{
-    size_t width = 0;
-    for (unsigned char byte : text) {
-        if ((byte & 0xC0) != 0x80)
-            ++width;
+    const auto trim = [&text]()
+    {
+        while (!text.empty() && text.back() == ' ')
+        {
+            text.pop_back();
+        }
+        while (!text.empty() && text.front() == ' ')
+        {
+            text.erase(text.begin());
+        }
+    };
+    trim();
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"')
+    {
+        text = text.substr(1, text.size() - 2);
     }
-    return width;
+    trim();
+    return text;
 }
 
-void trim_to_width(std::string& text, size_t limit)
+// The engine reports in English; unknown messages are shown as they are.
+std::string french(const std::string& text)
 {
-    while (!text.empty() && display_width(text)>limit) {
-        size_t start=text.size()-1;
-        while (start>0 &&
-               (static_cast<unsigned char>(text[start])&0xc0)==0x80)
-            --start;
-        text.erase(start);
+    static const std::pair<const char*, const char*> messages[] =
+    {
+        {"Settings restored - network card waits",
+         "Réglages remis. La carte réseau le sera à la fermeture du jeu"},
+        {"Nebula is closing", "Nebula se ferme"},
+        {"Game could not be monitored", "Impossible de suivre le jeu"},
+        {"Settings restored", "Vos réglages d'origine sont remis"},
+        {"Previous session restored", "La session précédente a été restaurée"},
+        {"Restore incomplete - recovery log kept",
+         "Restauration incomplète : la sauvegarde est gardée, réessayez"},
+        {"Restore incomplete", "Restauration incomplète : fermez le jeu, puis réessayez"},
+        {"Session log unreadable", "Sauvegarde de session illisible : restauration manuelle nécessaire"},
+        {"A session is already active", "Une session est déjà en cours"},
+        {"Could not create recovery log", "Impossible de créer la sauvegarde de sécurité"},
+        {"Could not start recovery watchdog", "Impossible de démarrer la restauration de secours"},
+        {"Create a Fortnite desktop shortcut in Epic Games",
+         "Créez un raccourci Fortnite sur le bureau depuis Epic Games"},
+        {"Desktop folder not found", "Dossier du bureau introuvable"},
+        {"Epic Games could not launch Fortnite", "Epic Games n'a pas pu lancer Fortnite"},
+        {"Fortnite game executable not found", "Le programme de Fortnite est introuvable"},
+        {"Game closed before attachment", "Le jeu s'est fermé trop tôt"},
+        {"Game executable not found", "Programme du jeu introuvable"},
+        {"Game launch failed", "Le jeu n'a pas pu démarrer"},
+        {"Cannot read current setting", "Impossible de lire le réglage actuel"},
+        {"Could not apply and verify saved setting", "Le réglage n'a pas pu être gardé"},
+        {"Could not save baseline scan", "L'analyse n'a pas pu être enregistrée"},
+        {"Could not save detected base settings", "L'analyse n'a pas pu être enregistrée"},
+        {"Confirmation required", "Confirmation nécessaire"},
+        {"Target unavailable", "Ce réglage n'existe pas sur ce PC"},
+        {"CPU boost has a custom mode", "Le turbo du processeur a déjà un réglage personnel"},
+        {"FilterKeys is already in use", "Les touches filtres sont déjà utilisées"},
+        {"Saved operation conflicts", "Ce réglage a été modifié ailleurs"}
+    };
+    if (text.empty())
+    {
+        return "raison inconnue";
     }
-}
-
-void row(const std::string& text = "", const char* color = WHITE)
-{
-    std::string visible = text;
-    trim_to_width(visible,static_cast<size_t>((std::max)(1,box_width-5)));
-    if (visible != text)
-        visible += "...";
-    const int padding = box_width - 2 - static_cast<int>(display_width(visible));
-    *frame_output << BRIGHT_BLACK << std::string(box_margin,' ') << "│ "
-              << RESET << color << visible
-              << std::string((std::max)(0, padding), ' ')
-              << BRIGHT_BLACK << " │\n" << RESET;
-    ++frame_line;
-}
-
-void colored_row(const std::vector<std::pair<std::string,const char*>>& parts)
-{
-    *frame_output << BRIGHT_BLACK << std::string(box_margin,' ') << "│ " << RESET;
-    size_t used=0;
-    const size_t limit=static_cast<size_t>((std::max)(1,box_width-2));
-    for (const auto& part:parts) {
-        std::string value=part.first;
-        trim_to_width(value,limit>used ? limit-used : 0);
-        *frame_output << part.second << value;
-        used+=display_width(value);
+    for (const auto& message : messages)
+    {
+        if (text.rfind(message.first, 0) == 0)
+        {
+            return message.second;
+        }
     }
-    *frame_output << RESET << std::string(limit-used,' ')
-                  << BRIGHT_BLACK << " │\n" << RESET;
-    ++frame_line;
+    return text;
 }
 
-void tweak_row(const Optimizer::TweakSetting& setting, bool selected)
+std::string tweak_label(size_t index)
 {
-    const ViewState state=view_state(setting);
-    colored_row({{selected ? "> " : "  ",selected ? LIGHT_PURPLE : BRIGHT_BLACK},
-                 {setting.durable.saved ? "* " : "  ",
-                  setting.durable.saved ? LIGHT_YELLOW : BRIGHT_BLACK},
-                 {"[",BRIGHT_BLACK},
-                 {view_label(state),view_color(state)},
-                 {"] ",BRIGHT_BLACK},
-                 {setting.label,selected ? LIGHT_PURPLE :
-                    setting.enabled ? LIGHT_GREEN : BRIGHT_BLACK},
-                 {setting.adjustable ? "  <[" + setting.value + "]>" : "",
-                  setting.adjustable ? LIGHT_CYAN : BRIGHT_BLACK}});
+    const TweakText* text = index < TWEAK_COUNT ? tweak_text(TWEAK_CATALOG[index].id) : nullptr;
+    return text ? text->label : index < TWEAK_COUNT ? TWEAK_CATALOG[index].label : "";
 }
 
-std::vector<std::string> frame_lines(const std::string& frame)
+std::string state_text(const Optimizer::TweakSetting& setting)
 {
-    std::vector<std::string> lines;
-    size_t start=0;
-    for (size_t end=frame.find('\n',start);end!=std::string::npos;
-         end=frame.find('\n',start)) {
-        lines.push_back(frame.substr(start,end-start));
-        start=end+1;
+    using Status = Optimizer::TweakStatus;
+    switch (view_state(setting))
+    {
+    case ViewState::Applied:
+        return setting.status == Status::RestartRequired ? "Au redémarrage" : "Actif";
+    case ViewState::Already:
+        return "Déjà optimisé";
+    case ViewState::Failed:
+        return setting.status == Status::AccessDenied ? "Accès refusé" : "Échec";
+    case ViewState::NotApplied:
+        break;
     }
-    return lines;
-}
-
-void present_frame(const std::string& frame, std::vector<std::string>& previous)
-{
-    const auto next=frame_lines(frame);
-    if (previous.empty()) std::cout << RESET << "\033[2J";
-    for (size_t i:changed_frame_rows(previous,next)) {
-        std::cout << RESET << "\033[" << (i+1) << ";1H\033[2K";
-        if (i<next.size()) std::cout << next[i];
+    if (setting.durable.drift)
+    {
+        return "Modifié";
     }
-    std::cout << std::flush;
-    previous=next;
-}
-
-void carousel_row(const CarouselLayout& layout, size_t selected)
-{
-    *frame_output << BRIGHT_BLACK << std::string(box_margin,' ') << "│ " << RESET
-                  << BOLD << LIGHT_PURPLE << "TWEAKS  " << RESET;
-    for (size_t tab = 0; tab < layout.tab_columns.size(); ++tab) {
-        if (tab)
-            *frame_output << " ";
-        const auto range = layout.tab_columns[tab];
-        const std::string label = layout.text.substr(
-            static_cast<size_t>(range.first - (box_margin+2)),
-            static_cast<size_t>(range.second - range.first));
-        *frame_output << (tab == selected ? BG_PURPLE : BG_BRIGHT_BLACK)
-                      << (tab == selected ? BRIGHT_WHITE : LIGHT_CYAN)
-                      << BOLD << label << RESET;
+    if (!setting.enabled)
+    {
+        return "Inactif";
     }
-    const int padding = box_width - 2 - static_cast<int>(layout.text.size());
-    *frame_output << std::string((std::max)(0, padding), ' ')
-                  << BRIGHT_BLACK << " │\n" << RESET;
-    ++frame_line;
+    return setting.status == Status::Unsupported ? "Non compatible" :
+           setting.status == Status::Skipped ? "Non appliqué" : "En attente";
 }
 
-void title(const std::string& subtitle)
+std::string describe(const Optimizer::TweakSetting& setting, size_t index)
 {
-    top_border();
-    row("NEBULA",BRIGHT_WHITE);
-    if (!subtitle.empty()) row(subtitle,LIGHT_PURPLE);
-    divider();
+    if (setting.durable.drift)
+    {
+        return "Ce réglage gardé a été modifié depuis. R le remet, S arrête de le garder.";
+    }
+    if (view_state(setting) == ViewState::Already)
+    {
+        return "Déjà réglé sur ce PC : Nebula n'y touchera pas.";
+    }
+    const TweakText* text = index < TWEAK_COUNT ? tweak_text(TWEAK_CATALOG[index].id) : nullptr;
+    std::string result = text ? text->sentence : "";
+    if (setting.durable.saved)
+    {
+        result += " Gardé après l'arrêt.";
+    }
+    else if (setting.needs_validation)
+    {
+        result += " Expérimental : à vérifier avec le test A/B.";
+    }
+    return result;
 }
 
-std::string shorten_path(const std::string& path, size_t maximum)
+bool needs_save_confirmation(size_t index)
 {
-    if (path.size() <= maximum)
-        return path;
-    return "..." + path.substr(path.size() - (maximum - 3));
+    static const char* const ids[] =
+    {
+        "display_max_refresh", "ac_core_parking", "diagnostic_usb_suspend",
+        "accessibility_hotkeys", "filterkeys_fast_repeat", "ac_cpu_minimum_100",
+        "nic_interrupt_moderation", "ethernet_rsc", "energy_efficient_ethernet",
+        "nic_flow_control", "game_performance_cpu_sets", "game_io_priority",
+        "global_timer_resolution", "pause_search_indexing", "pause_update_downloads"
+    };
+    return index < TWEAK_COUNT &&
+        std::any_of(std::begin(ids), std::end(ids), [index](const char* id)
+        {
+            return std::strcmp(id, TWEAK_CATALOG[index].id) == 0;
+        });
 }
 
-bool elevated()
+bool changes_display(size_t index)
 {
-    HANDLE token = nullptr;
-    TOKEN_ELEVATION elevation{};
-    DWORD size = 0;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
-        return false;
-    const bool success = GetTokenInformation(token, TokenElevation, &elevation,
-                                             sizeof(elevation), &size) != FALSE;
-    CloseHandle(token);
-    return success && elevation.TokenIsElevated != 0;
+    return index < TWEAK_COUNT &&
+           std::strcmp(TWEAK_CATALOG[index].id, "display_max_refresh") == 0;
 }
 
-std::string memory_bar(double ratio, int width)
+std::string capture_text(const PresentMonMetrics& metrics)
 {
-    ratio = (std::max)(0.0, (std::min)(1.0, ratio));
-    const int filled = static_cast<int>(ratio * width + 0.5);
-    return repeat("█", filled) + repeat("░", width - filled);
+    if (metrics.state != PresentMonDataState::Valid)
+    {
+        return "Aucune image mesurée : gardez le jeu ouvert et affiché, puis réessayez";
+    }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(0) << metrics.average_fps << " images/s  ·  "
+        << std::setprecision(1) << "99 % des images en moins de " << metrics.frame.p99
+        << " ms  ·  " << metrics.stutters << " saccades";
+    if (metrics.events_lost)
+    {
+        out << "  ·  mesure incomplète";
+    }
+    return out.str();
 }
 
 std::string benchmark_comparison(const std::vector<PresentMonMetrics>& before,
                                  const std::vector<PresentMonMetrics>& after)
 {
-    const auto mean_of = [](const std::vector<PresentMonMetrics>& runs,
-                            bool input, bool p95) {
-        double total = 0.0; size_t count = 0;
-        for (const auto& run : runs) {
-            const MetricSummary& metric = input ? run.input : run.frame;
-            if (!metric.samples) continue;
-            total += p95 ? metric.p95 : metric.median; ++count;
+    const auto mean = [](const std::vector<PresentMonMetrics>& runs)
+    {
+        double total = 0.0;
+        for (const auto& run : runs)
+        {
+            total += run.frame.p95;
         }
-        return count ? total / count : 0.0;
+        return runs.empty() ? 0.0 : total / static_cast<double>(runs.size());
     };
-    const double before_input = mean_of(before, true, false);
-    const double after_input = mean_of(after, true, false);
-    const double before_frame = mean_of(before, false, true);
-    const double after_frame = mean_of(after, false, true);
-    const auto spread = [&](const std::vector<PresentMonMetrics>& runs, bool input) {
-        const double center = mean_of(runs, input, !input);
-        double total = 0.0; size_t count = 0;
-        for (const auto& run : runs) {
-            const MetricSummary& metric = input ? run.input : run.frame;
-            if (!metric.samples) continue;
-            total += std::abs((input ? metric.median : metric.p95) - center); ++count;
+    const auto spread = [&mean](const std::vector<PresentMonMetrics>& runs)
+    {
+        const double center = mean(runs);
+        double total = 0.0;
+        for (const auto& run : runs)
+        {
+            total += std::abs(run.frame.p95 - center);
         }
-        return count ? total / count : 0.0;
+        return runs.empty() ? 0.0 : total / static_cast<double>(runs.size());
     };
-    const double noise = (std::max)(spread(before, true), spread(after, true));
+    const double change = mean(after) - mean(before);
+    const double noise = (std::max)(spread(before), spread(after));
     std::ostringstream out;
-    out << std::fixed << std::setprecision(1) << "A/B " << before.size() << "x: ";
-    if (before_input && after_input)
-        out << "input " << (after_input - before_input) << " ms";
-    else out << "input n/a";
-    if (before_frame && after_frame)
-        out << "  frame p95 " << (after_frame - before_frame) << " ms";
-    if (before_input && after_input)
-        out << (before_input - after_input > noise && before_input > after_input ?
-                "  repeatable improvement" :
-                after_input - before_input > noise ? "  regression" : "  within variation");
+    out << std::fixed << std::setprecision(2) << "Test A/B : images lentes "
+        << (change > 0.0 ? "+" : "") << change << " ms, "
+        << (change < -noise ? "mieux" : change > noise ? "moins bien" : "pas de différence nette");
     return out.str();
 }
 
@@ -576,7 +524,7 @@ public:
         ULONG result = StartTraceA(&_session, _session_name.c_str(), properties);
         if (result != ERROR_SUCCESS) {
             _session = 0;
-            _status = "Native ETW could not start";
+            _status = "Mesure impossible à démarrer";
             return false;
         }
         static const GUID dxgi = {0xca11c036, 0x0102, 0x4a2d,
@@ -585,7 +533,7 @@ public:
             TRACE_LEVEL_VERBOSE, ~0ULL, 0, 0, nullptr);
         if (result != ERROR_SUCCESS) {
             stop();
-            _status = "DXGI ETW provider unavailable";
+            _status = "Mesure des images indisponible";
             return false;
         }
         const ULONGLONG system_keywords = EVENT_TRACE_FLAG_DPC |
@@ -605,7 +553,7 @@ public:
         if (_trace == INVALID_PROCESSTRACE_HANDLE) {
             _trace = 0;
             stop();
-            _status = "Native ETW trace unavailable";
+            _status = "Mesure des images indisponible";
             return false;
         }
         QueryPerformanceFrequency(&_frequency);
@@ -616,7 +564,7 @@ public:
             ProcessTrace(&trace, 1, nullptr, nullptr);
             _active.store(false);
         });
-        _status = "Capturing frame pacing with native ETW (10 s)";
+        _status = "Mesure des images en cours (10 s)";
         return true;
     }
 
@@ -737,7 +685,7 @@ private:
         _last_result.disk_events = _disk_events.load();
         _last_result.events_lost = _events_lost;
         _result_ready = true;
-        _status = presentmon_compact_text(_last_result);
+        _status = capture_text(_last_result);
     }
 
     DWORD _pid = 0;
@@ -754,7 +702,7 @@ private:
     PresentMonMetrics _last_result{};
     bool _result_ready = false;
     bool _capture_pending = false;
-    std::string _status = "Frame pacing: not measured";
+    std::string _status = "";
     std::atomic<size_t> _dpc_events{0};
     std::atomic<size_t> _isr_events{0};
     std::atomic<size_t> _context_switches{0};
@@ -804,590 +752,1141 @@ private:
 
 } // namespace
 
-class TrayIcon {
+class TrayIcon
+{
 public:
-    TrayIcon() : _window(nullptr), _show(false), _stop(false), _ready(false)
+    explicit TrayIcon(std::function<void()> on_windows_exit)
+        : _on_windows_exit(std::move(on_windows_exit)),
+          _wake(CreateEventW(nullptr, FALSE, FALSE, nullptr))
     {
-        _thread = std::thread([this] { message_loop(); });
+        wake_event.store(_wake);
+        _thread = std::thread([this]
+        {
+            message_loop();
+        });
         while (!_ready.load())
+        {
             Sleep(1);
+        }
     }
 
     ~TrayIcon()
     {
         if (_window)
-            PostMessageA(_window, WM_CLOSE, 0, 0);
+        {
+            PostMessageW(_window, WM_CLOSE, 0, 0);
+        }
         if (_thread.joinable())
+        {
             _thread.join();
+        }
+        wake_event.store(nullptr);
+        if (_wake)
+        {
+            CloseHandle(_wake);
+        }
     }
 
+    TrayIcon(const TrayIcon&) = delete;
+    TrayIcon& operator=(const TrayIcon&) = delete;
+
+    // Signalled by a tray command and whenever another window comes to front.
+    HANDLE wake() const { return _wake; }
     bool show_requested() { return _show.exchange(false); }
-    bool stop_requested() { return _stop.exchange(false); }
-    void notify_restored() const
+    // Dialogs only look at the request; the screen that acts on it takes it.
+    bool stop_pending() const { return _stop.load() || _quit.load(); }
+    bool take_stop() { return _stop.exchange(false); }
+    bool quit_requested() const { return _quit.load(); }
+
+    void set_active(bool active)
+    {
+        _active.store(active);
+        if (!_window)
+        {
+            return;
+        }
+        NOTIFYICONDATAW icon = icon_data();
+        icon.uFlags = NIF_TIP;
+        Shell_NotifyIconW(NIM_MODIFY, &icon);
+    }
+
+    void notify(const wchar_t* text) const
     {
         if (!_window)
+        {
             return;
-        NOTIFYICONDATAA icon{};
-        icon.cbSize = sizeof(icon);
-        icon.hWnd = _window;
-        icon.uID = 1;
+        }
+        NOTIFYICONDATAW icon = icon_data();
         icon.uFlags = NIF_INFO;
-        icon.dwInfoFlags = NIIF_INFO;
-        strcpy_s(icon.szInfoTitle, "Nebula");
-        strcpy_s(icon.szInfo, "Settings restored");
-        Shell_NotifyIconA(NIM_MODIFY, &icon);
+        icon.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+        wcscpy_s(icon.szInfoTitle, L"Nebula");
+        wcsncpy_s(icon.szInfo, text, _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &icon);
+    }
+
+    void remove() const
+    {
+        if (_window)
+        {
+            NOTIFYICONDATAW icon = icon_data();
+            Shell_NotifyIconW(NIM_DELETE, &icon);
+        }
     }
 
 private:
     static constexpr UINT CALLBACK_MESSAGE = WM_APP + 7;
     static constexpr UINT SHOW_COMMAND = 101;
     static constexpr UINT STOP_COMMAND = 102;
+    static constexpr UINT QUIT_COMMAND = 103;
+    static inline std::atomic<HANDLE> wake_event{nullptr};
+
+    static void CALLBACK on_front_window(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD)
+    {
+        const HANDLE event = wake_event.load();
+        if (event)
+        {
+            SetEvent(event);
+        }
+    }
+
+    NOTIFYICONDATAW icon_data() const
+    {
+        NOTIFYICONDATAW icon{};
+        icon.cbSize = sizeof(icon);
+        icon.hWnd = _window;
+        icon.uID = 1;
+        wcscpy_s(icon.szTip, _active.load() ? L"Nebula - session en cours" : L"Nebula - prêt");
+        return icon;
+    }
+
+    void add_icon() const
+    {
+        NOTIFYICONDATAW icon = icon_data();
+        icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        icon.uCallbackMessage = CALLBACK_MESSAGE;
+        icon.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
+        if (!icon.hIcon)
+        {
+            icon.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+        }
+        Shell_NotifyIconW(NIM_ADD, &icon);
+    }
+
+    void show_menu()
+    {
+        const HMENU menu = CreatePopupMenu();
+        if (!menu)
+        {
+            return;
+        }
+        AppendMenuW(menu, MF_STRING, SHOW_COMMAND, L"Ouvrir Nebula");
+        if (_active.load())
+        {
+            AppendMenuW(menu, MF_STRING, STOP_COMMAND, L"Arrêter et restaurer");
+        }
+        AppendMenuW(menu, MF_STRING, QUIT_COMMAND, L"Quitter");
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        SetForegroundWindow(_window);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, _window, nullptr);
+        PostMessageW(_window, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+
+    void request(std::atomic<bool>& flag)
+    {
+        flag.store(true);
+        SetEvent(_wake);
+    }
+
+    LRESULT handle(UINT message, WPARAM wparam, LPARAM lparam)
+    {
+        if (message == _taskbar_created && message)
+        {
+            // Explorer restarted and forgot every icon.
+            add_icon();
+            return 0;
+        }
+        switch (message)
+        {
+        case CALLBACK_MESSAGE:
+            if (lparam == WM_LBUTTONUP)
+            {
+                request(_show);
+            }
+            else if (lparam == WM_RBUTTONUP)
+            {
+                show_menu();
+            }
+            return 0;
+        case WM_COMMAND:
+            if (LOWORD(wparam) == SHOW_COMMAND)
+            {
+                request(_show);
+            }
+            else if (LOWORD(wparam) == STOP_COMMAND)
+            {
+                request(_stop);
+            }
+            else if (LOWORD(wparam) == QUIT_COMMAND)
+            {
+                request(_quit);
+            }
+            return 0;
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            // Only once Windows is really closing: another app may still cancel.
+            if (wparam && _on_windows_exit)
+            {
+                _on_windows_exit();
+            }
+            return 0;
+        case WM_CLOSE:
+            DestroyWindow(_window);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(_window, message, wparam, lparam);
+        }
+    }
 
     static LRESULT CALLBACK window_proc(HWND window, UINT message,
                                         WPARAM wparam, LPARAM lparam)
     {
-        TrayIcon* tray = reinterpret_cast<TrayIcon*>(
-            GetWindowLongPtrA(window, GWLP_USERDATA));
-        if (message == WM_NCCREATE) {
-            auto* create = reinterpret_cast<CREATESTRUCTA*>(lparam);
-            SetWindowLongPtrA(window, GWLP_USERDATA,
+        if (message == WM_NCCREATE)
+        {
+            const auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
+            SetWindowLongPtrW(window, GWLP_USERDATA,
                               reinterpret_cast<LONG_PTR>(create->lpCreateParams));
             return TRUE;
         }
-        if (!tray)
-            return DefWindowProcA(window, message, wparam, lparam);
-        if (message == CALLBACK_MESSAGE) {
-            if (lparam == WM_LBUTTONDBLCLK || lparam == WM_LBUTTONUP)
-                tray->_show.store(true);
-            if (lparam == WM_RBUTTONUP) {
-                HMENU menu = CreatePopupMenu();
-                if (!menu) return 0;
-                AppendMenuA(menu, MF_STRING, SHOW_COMMAND, "Open Nebula");
-                AppendMenuA(menu, MF_STRING, STOP_COMMAND, "Stop and restore");
-                POINT cursor{};
-                GetCursorPos(&cursor);
-                SetForegroundWindow(window);
-                TrackPopupMenu(menu, TPM_RIGHTBUTTON, cursor.x, cursor.y,
-                               0, window, nullptr);
-                DestroyMenu(menu);
-            }
-            return 0;
+        auto* tray = reinterpret_cast<TrayIcon*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (!tray || !tray->_window)
+        {
+            return DefWindowProcW(window, message, wparam, lparam);
         }
-        if (message == WM_COMMAND) {
-            if (LOWORD(wparam) == SHOW_COMMAND)
-                tray->_show.store(true);
-            if (LOWORD(wparam) == STOP_COMMAND)
-                tray->_stop.store(true);
-            return 0;
-        }
-        if (message == WM_CLOSE) {
-            DestroyWindow(window);
-            return 0;
-        }
-        if (message == WM_DESTROY) {
-            PostQuitMessage(0);
-            return 0;
-        }
-        return DefWindowProcA(window, message, wparam, lparam);
+        return tray->handle(message, wparam, lparam);
     }
 
     void message_loop()
     {
-        HINSTANCE instance = GetModuleHandleA(nullptr);
-        WNDCLASSA klass{};
+        const HINSTANCE instance = GetModuleHandleW(nullptr);
+        WNDCLASSW klass{};
         klass.lpfnWndProc = window_proc;
         klass.hInstance = instance;
-        klass.lpszClassName = "NebulaOptimizerTray";
-        RegisterClassA(&klass);
-        HWND window = CreateWindowExA(WS_EX_TOOLWINDOW, klass.lpszClassName,
-            "Nebula tray", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
-            instance, this);
+        klass.lpszClassName = L"NebulaOptimizerTray";
+        RegisterClassW(&klass);
+        _taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+        const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW, klass.lpszClassName,
+            L"Nebula", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, this);
         _window = window;
-        if (!window) {
+        if (!window)
+        {
             _ready.store(true);
-            UnregisterClassA(klass.lpszClassName, instance);
+            UnregisterClassW(klass.lpszClassName, instance);
             return;
         }
-        NOTIFYICONDATAA icon{};
-        icon.cbSize = sizeof(icon);
-        icon.hWnd = window;
-        icon.uID = 1;
-        icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        icon.uCallbackMessage = CALLBACK_MESSAGE;
-        icon.hIcon = LoadIconA(instance, MAKEINTRESOURCEA(1));
-        if (!icon.hIcon)
-            icon.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
-        strcpy_s(icon.szTip, "Nebula - active");
-        Shell_NotifyIconA(NIM_ADD, &icon);
+        // Nebula runs as administrator, which blocks this message by default.
+        ChangeWindowMessageFilterEx(window, _taskbar_created, MSGFLT_ALLOW, nullptr);
+        add_icon();
+        const HWINEVENTHOOK hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND, nullptr, on_front_window, 0, 0, WINEVENT_OUTOFCONTEXT);
         _ready.store(true);
         MSG message{};
-        while (GetMessageA(&message, nullptr, 0, 0) > 0) {
+        while (GetMessageW(&message, nullptr, 0, 0) > 0)
+        {
             TranslateMessage(&message);
-            DispatchMessageA(&message);
+            DispatchMessageW(&message);
         }
-        Shell_NotifyIconA(NIM_DELETE, &icon);
-        UnregisterClassA(klass.lpszClassName, instance);
+        if (hook)
+        {
+            UnhookWinEvent(hook);
+        }
+        remove();
+        UnregisterClassW(klass.lpszClassName, instance);
     }
 
+    std::function<void()> _on_windows_exit;
+    HANDLE _wake;
+    std::atomic<HWND> _window{nullptr};
+    UINT _taskbar_created = 0;
+    std::atomic<bool> _show{false};
+    std::atomic<bool> _stop{false};
+    std::atomic<bool> _quit{false};
+    std::atomic<bool> _active{false};
+    std::atomic<bool> _ready{false};
     std::thread _thread;
-    HWND _window;
-    std::atomic<bool> _show;
-    std::atomic<bool> _stop;
-    std::atomic<bool> _ready;
 };
 
 Tui::Tui()
     : _is_running(true), _current_screen(STARTUP)
 {
+    current_tui = this;
     init();
-    _tray = std::make_unique<TrayIcon>();
+    show_notice("NEBULA", "Analyse de vos réglages…");
+    _tray = std::make_unique<TrayIcon>([this]
+    {
+        shutdown(false);
+    });
     select_default_profile();
     if (!_selected_profile_path.empty())
+    {
         _optimizer.scan_saved(_selected_profile_path);
+    }
+    if (!_optimizer.restoration_status().empty())
+    {
+        set_home_message(french(_optimizer.restoration_status()),
+                         _optimizer.recovery_blocked() ? Tone::Bad : Tone::Good);
+    }
 }
 
 Tui::~Tui()
 {
-    _optimizer.restore();
-    if (_console_font_changed) {
-        HANDLE output=GetStdHandle(STD_OUTPUT_HANDLE);
-        CONSOLE_FONT_INFOEX current{};
-        current.cbSize=sizeof(current);
-        if (output!=INVALID_HANDLE_VALUE &&
-            GetCurrentConsoleFontEx(output,FALSE,&current) &&
-            _wcsicmp(current.FaceName,_applied_console_font.FaceName)==0 &&
-            current.dwFontSize.Y==_applied_console_font.dwFontSize.Y)
-            SetCurrentConsoleFontEx(output,FALSE,&_original_console_font);
+    {
+        const std::lock_guard<std::mutex> lock(_session_mutex);
+        _shutting_down.store(true);
+        _optimizer.restore();
     }
-    std::cout << "\033[0m\033[?25h";
+    restore_console();
+    {
+        const std::lock_guard<std::mutex> finished(_shutdown_mutex);
+    }
+    // Not under the lock: the tray thread may still need it to finish.
+    _tray.reset();
+    current_tui = nullptr;
 }
 
 void Tui::emergency_restore()
 {
-    const bool was_active = _optimizer.is_optimized();
-    _optimizer.restore();
-    if (was_active && _optimizer.restoration_succeeded() &&
-        !_restore_notice_sent.exchange(true) && _tray) {
-        _tray->notify_restored();
+    shutdown(true);
+}
+
+void Tui::shutdown(bool notify)
+{
+    const std::lock_guard<std::mutex> whole(_shutdown_mutex);
+    _shutting_down.store(true);
+    Optimizer::begin_shutdown();
+    bool restored = false;
+    {
+        const std::lock_guard<std::mutex> lock(_session_mutex);
+        const bool was_active = _optimizer.is_optimized();
+        _optimizer.restore();
+        restored = was_active && _optimizer.restoration_succeeded();
+    }
+    restore_console();
+    if (!notify || !_tray)
+    {
+        return;
+    }
+    if (restored && !_restore_notice_sent.exchange(true))
+    {
+        _tray->notify(L"Vos réglages d'origine sont remis.");
         Sleep(1000);
     }
+    _tray->remove();
 }
 
 void Tui::init()
 {
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    _original_output_page = GetConsoleOutputCP();
+    _original_input_page = GetConsoleCP();
+    GetConsoleTitleW(_original_title, 256);
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
-    SetConsoleTitleA("Nebula Optimizer");
+    SetConsoleTitleW(L"Nebula Optimizer");
 
-    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD mode = 0;
-    if (output != INVALID_HANDLE_VALUE && GetConsoleMode(output, &mode)) {
-        // Only the classic console owns its font. Windows Terminal and other
-        // hosts keep their own user-selected font settings.
-        if (GetEnvironmentVariableW(L"WT_SESSION",nullptr,0)==0 &&
-            GetConsoleWindow() && IsWindowVisible(GetConsoleWindow())) {
+    const HWND window = GetConsoleWindow();
+    const bool classic = window && !stand_in_window(window) && IsWindowVisible(window);
+    _theme.fine_glyphs = !classic;
+    _output_mode_known = output != INVALID_HANDLE_VALUE &&
+                         GetConsoleMode(output, &_original_output_mode);
+    if (_output_mode_known)
+    {
+        // Only the classic console owns its font. Windows Terminal keeps the
+        // font chosen by the user.
+        if (classic)
+        {
             CONSOLE_FONT_INFOEX original{};
-            original.cbSize=sizeof(original);
-            if (GetCurrentConsoleFontEx(output,FALSE,&original) &&
-                ((original.FontFamily & TMPF_TRUETYPE)==0 ||
-                 original.FaceName[0]==L'\0' ||
-                 _wcsicmp(original.FaceName,L"Terminal")==0 ||
-                 _wcsicmp(original.FaceName,L"__DefaultTTFont__")==0 ||
-                 ((_wcsicmp(original.FaceName,L"Consolas")==0 ||
-                   _wcsicmp(original.FaceName,L"Lucida Console")==0) &&
-                  original.dwFontSize.Y<18))) {
-                CONSOLE_FONT_INFOEX desired=original;
-                desired.dwFontSize={0,18};
-                desired.FontFamily=FF_MODERN | TMPF_VECTOR | TMPF_TRUETYPE;
-                desired.FontWeight=FW_NORMAL;
-                std::wmemset(desired.FaceName,0,LF_FACESIZE);
-                std::wmemcpy(desired.FaceName,L"Consolas",8);
-                if (SetCurrentConsoleFontEx(output,FALSE,&desired)) {
+            original.cbSize = sizeof(original);
+            if (GetCurrentConsoleFontEx(output, FALSE, &original) &&
+                ((original.FontFamily & TMPF_TRUETYPE) == 0 ||
+                 original.FaceName[0] == L'\0' ||
+                 _wcsicmp(original.FaceName, L"Terminal") == 0 ||
+                 _wcsicmp(original.FaceName, L"__DefaultTTFont__") == 0 ||
+                 ((_wcsicmp(original.FaceName, L"Consolas") == 0 ||
+                   _wcsicmp(original.FaceName, L"Lucida Console") == 0) &&
+                  original.dwFontSize.Y < 18)))
+            {
+                CONSOLE_FONT_INFOEX desired = original;
+                desired.dwFontSize = {0, 18};
+                desired.FontFamily = FF_MODERN | TMPF_VECTOR | TMPF_TRUETYPE;
+                desired.FontWeight = FW_NORMAL;
+                wcscpy_s(desired.FaceName, L"Consolas");
+                if (SetCurrentConsoleFontEx(output, FALSE, &desired))
+                {
                     CONSOLE_FONT_INFOEX verified{};
-                    verified.cbSize=sizeof(verified);
-                    if (GetCurrentConsoleFontEx(output,FALSE,&verified) &&
-                        _wcsicmp(verified.FaceName,L"Consolas")==0) {
-                        _original_console_font=original;
-                        _applied_console_font=verified;
-                        _console_font_changed=true;
-                    } else {
-                        SetCurrentConsoleFontEx(output,FALSE,&original);
+                    verified.cbSize = sizeof(verified);
+                    if (GetCurrentConsoleFontEx(output, FALSE, &verified) &&
+                        _wcsicmp(verified.FaceName, L"Consolas") == 0)
+                    {
+                        _original_console_font = original;
+                        _applied_console_font = verified;
+                        _console_font_changed = true;
+                    }
+                    else
+                    {
+                        SetCurrentConsoleFontEx(output, FALSE, &original);
                     }
                 }
             }
         }
-        SetConsoleMode(output, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-        CONSOLE_SCREEN_BUFFER_INFOEX info{};
-        info.cbSize = sizeof(info);
-        if (elevated() && GetConsoleScreenBufferInfoEx(output, &info)) {
-            const COLORREF palette[16] = {
-                RGB(0, 0, 0), RGB(70, 95, 180), RGB(70, 155, 125),
-                RGB(65, 155, 180), RGB(195, 75, 85), RGB(145, 95, 190),
-                RGB(200, 160, 75), RGB(200, 210, 225), RGB(105, 120, 140),
-                RGB(105, 145, 230), RGB(108, 214, 174), RGB(121, 198, 220),
-                RGB(244, 117, 130), RGB(163, 148, 243), RGB(230, 194, 120),
-                RGB(238, 243, 250)
-            };
-            std::copy(std::begin(palette), std::end(palette), info.ColorTable);
-            SetConsoleScreenBufferInfoEx(output, &info);
-        }
-        SetConsoleTextAttribute(output, FOREGROUND_RED | FOREGROUND_GREEN |
-                                        FOREGROUND_BLUE);
+        SetConsoleMode(output, _original_output_mode | ENABLE_PROCESSED_OUTPUT |
+                               ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     }
-    std::cout << RESET;
+    _input_mode_known = input != INVALID_HANDLE_VALUE &&
+                        GetConsoleMode(input, &_original_input_mode);
+    if (_input_mode_known)
+    {
+        // Text selection by click would freeze the app until a key is pressed.
+        SetConsoleMode(input, (_original_input_mode | ENABLE_EXTENDED_FLAGS |
+                               ENABLE_WINDOW_INPUT | ENABLE_PROCESSED_INPUT) &
+                              ~(ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT));
+    }
+    // 24-bit colour exists since Windows 10 1703. NEBULA_16_COLORS forces the
+    // plain palette for a terminal that shows wrong colours.
+    _theme.truecolor = GetEnvironmentVariableW(L"NEBULA_16_COLORS", nullptr, 0) == 0;
+    _console_restored.store(false);
+    // Separate screen: the shell text the user had comes back on exit.
+    write_console("\033[?1049h\033[?25l\033[2J");
 }
 
-void Tui::clear_screen()
+void Tui::restore_console()
 {
-    update_layout();
-    std::cout << RESET << "\033[2J\033[H";
+    if (_console_restored.exchange(true))
+    {
+        return;
+    }
+    write_console("\033[?2026l\033[0m\033[?25h\033[?1049l");
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (_console_font_changed)
+    {
+        // A font the user picked in the meantime stays.
+        CONSOLE_FONT_INFOEX current{};
+        current.cbSize = sizeof(current);
+        if (GetCurrentConsoleFontEx(output, FALSE, &current) &&
+            _wcsicmp(current.FaceName, _applied_console_font.FaceName) == 0 &&
+            current.dwFontSize.Y == _applied_console_font.dwFontSize.Y)
+        {
+            SetCurrentConsoleFontEx(output, FALSE, &_original_console_font);
+        }
+    }
+    if (_output_mode_known)
+    {
+        SetConsoleMode(output, _original_output_mode);
+    }
+    if (_input_mode_known)
+    {
+        SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE),
+                       _original_input_mode | ENABLE_EXTENDED_FLAGS);
+    }
+    if (_original_output_page)
+    {
+        SetConsoleOutputCP(_original_output_page);
+    }
+    if (_original_input_page)
+    {
+        SetConsoleCP(_original_input_page);
+    }
+    SetConsoleTitleW(_original_title);
 }
 
-std::string Tui::read_input(const std::string& prompt)
+void Tui::present(const Render::Frame& frame)
 {
-    std::cout << LIGHT_CYAN << BOLD << "\n"
-              << std::string(box_margin+2,' ') << "> " << RESET << prompt << " ";
-    std::string value;
-    std::getline(std::cin, value);
-    return value;
+    if (_shutting_down.load())
+    {
+        return;
+    }
+    const COORD size = console_size();
+    if (size.X != _drawn_size.X || size.Y != _drawn_size.Y)
+    {
+        _previous_lines.clear();
+        _drawn_size = size;
+    }
+    const std::string bytes = Render::frame_bytes(_previous_lines, frame.lines, size.X, size.Y);
+    if (!bytes.empty())
+    {
+        write_console(bytes);
+    }
+    _previous_lines = frame.lines;
 }
 
-int Tui::select_menu(const std::string& heading,
-                     const std::vector<std::string>& options, size_t initial)
+void Tui::invalidate()
 {
-    if (options.empty()) return -1;
-    MenuCursorGuard cursor_guard;
-    size_t cursor = (std::min)(initial, options.size() - 1);
+    _previous_lines.clear();
+}
+
+bool Tui::size_changed() const
+{
+    const COORD size = console_size();
+    return size.X != _drawn_size.X || size.Y != _drawn_size.Y;
+}
+
+void Tui::show_notice(const std::string& title, const std::string& text)
+{
+    ListView view;
+    view.title = title;
+    view.body = {text};
+    view.hints.clear();
+    size_t scroll = 0;
+    const COORD size = console_size();
+    present(Render::render_list(view, 0, scroll, size.X, size.Y, _theme));
+}
+
+bool Tui::start_session(const std::string& path, bool launch_if_missing)
+{
+    const std::lock_guard<std::mutex> lock(_session_mutex);
+    return !_shutting_down.load() && _optimizer.optimize(path, launch_if_missing);
+}
+
+bool Tui::refresh_session(const std::string& path)
+{
+    const std::lock_guard<std::mutex> lock(_session_mutex);
+    return !_shutting_down.load() && _optimizer.refresh_session(path);
+}
+
+void Tui::set_home_message(const std::string& text, Tone tone)
+{
+    _home_message = text;
+    _home_tone = tone;
+}
+
+void Tui::hide_window()
+{
+    const HWND window = GetConsoleWindow();
+    if (!window)
+    {
+        return;
+    }
+    if (!_hide_explained)
+    {
+        _hide_explained = true;
+        _tray->notify(L"Nebula reste ouvert ici. Cliquez sur l'icône pour le rouvrir.");
+    }
+    ShowWindow(window, stand_in_window(window) ? SW_MINIMIZE : SW_HIDE);
+}
+
+void Tui::show_window()
+{
+    const HWND window = GetConsoleWindow();
+    if (!window)
+    {
+        return;
+    }
+    if (!stand_in_window(window))
+    {
+        ShowWindow(window, SW_SHOW);
+    }
+    ShowWindow(window, SW_RESTORE);
+    SetForegroundWindow(window);
+}
+
+std::string Tui::read_input(const std::string& title, const std::string& help,
+                            const std::string& prompt)
+{
+    invalidate();
+    show_notice(title, help);
+    // The prompt replaces the footer line, right under the card.
+    write_console("\033[" + std::to_string(_previous_lines.size()) + ";3H\033[K" +
+                  _theme.color(Tone::Accent) + prompt + Render::RESET_STYLE + " \033[?25h");
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    const bool mode_known = GetConsoleMode(input, &mode) != FALSE;
+    if (mode_known)
+    {
+        SetConsoleMode(input, ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
+                              ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS);
+    }
+    drop_queued_input();
+    std::vector<wchar_t> text(4096);
+    DWORD read = 0;
+    if (!ReadConsoleW(input, text.data(), static_cast<DWORD>(text.size()), &read, nullptr))
+    {
+        read = 0;
+    }
+    if (mode_known && !_console_restored.load())
+    {
+        SetConsoleMode(input, mode);
+    }
+    if (!_console_restored.load())
+    {
+        write_console("\033[?25l");
+    }
+    invalidate();
+    std::wstring value(text.data(), read);
+    while (!value.empty() && (value.back() == L'\r' || value.back() == L'\n'))
+    {
+        value.pop_back();
+    }
+    return unquoted(narrow(value));
+}
+
+int Tui::select_list(const ListView& view, size_t initial)
+{
+    size_t cursor = view.items.empty() ? 0 : (std::min)(initial, view.items.size() - 1);
     size_t scroll = 0;
     bool redraw = true;
-    std::vector<std::string> previous_frame;
     ULONGLONG next_game_check = 0;
-    while (true) {
-        if (_tray && _tray->stop_requested()) return -1;
+    while (true)
+    {
+        if (_shutting_down.load() || _tray->stop_pending())
+        {
+            return -1;
+        }
         const ULONGLONG now = GetTickCount64();
-        if (now >= next_game_check) {
-            next_game_check = now + 500;
+        if (now >= next_game_check)
+        {
+            next_game_check = now + 1000;
             if ((_optimizer.has_game_process() || _optimizer.is_waiting_for_game()) &&
-                !_optimizer.is_game_running()) return -1;
-        }
-        if (_tray && _tray->show_requested()) {
-            HWND window = GetConsoleWindow();
-            if (window) {
-                ShowWindow(window, SW_SHOW);
-                ShowWindow(window, SW_RESTORE);
-                SetForegroundWindow(window);
+                !_optimizer.is_game_running())
+            {
+                return -1;
             }
         }
-        HWND window = GetConsoleWindow();
-        if (window && IsIconic(window)) ShowWindow(window, SW_HIDE);
-        if (redraw) {
-            update_layout();
-            std::ostringstream frame;
-            frame_output = &frame;
-            frame_line = 0;
-            title(heading);
-            CONSOLE_SCREEN_BUFFER_INFO info{};
-            const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
-            size_t visible = 10;
-            if (output != INVALID_HANDLE_VALUE &&
-                GetConsoleScreenBufferInfo(output, &info)) {
-                const int height = info.srWindow.Bottom - info.srWindow.Top + 1;
-                visible = static_cast<size_t>((std::max)(1,
-                    (std::min)(10, height - 9)));
-            }
-            scroll = scroll_to_cursor(scroll, cursor, visible);
-            for (size_t index = scroll;
-                 index < options.size() && index < scroll + visible; ++index)
-                row(std::string(index == cursor ? "> " : "  ") + options[index],
-                    index == cursor ? LIGHT_PURPLE : WHITE);
-            divider();
-            row("[J/K or arrows] Move  [Enter/L] Select  [Esc/H] Back",
-                BRIGHT_BLACK);
-            bottom_border();
-            frame_output = &std::cout;
-            present_frame(frame.str(), previous_frame);
+        if (_dialog_tick)
+        {
+            _dialog_tick();
+        }
+        if (_tray->show_requested())
+        {
+            show_window();
+        }
+        const bool hidden = window_hidden();
+        if (!hidden && (redraw || size_changed()))
+        {
+            const COORD size = console_size();
+            present(Render::render_list(view, cursor, scroll, size.X, size.Y, _theme));
             redraw = false;
         }
-        if (!_kbhit()) { wait_for_menu_key(100); continue; }
-        switch (read_menu_key()) {
-        case MenuKey::Up:
-            cursor = move_tweak_cursor(cursor, -1, options.size());
-            redraw = true;
-            break;
-        case MenuKey::Down:
-            cursor = move_tweak_cursor(cursor, 1, options.size());
-            redraw = true;
-            break;
-        case MenuKey::Right:
-        case MenuKey::Select: return static_cast<int>(cursor);
-        case MenuKey::Left:
-        case MenuKey::Back: return -1;
-        default: break;
+        wait_for_any({GetStdHandle(STD_INPUT_HANDLE), _tray->wake()}, hidden ? 1000 : 250);
+        InputEvent event;
+        while (next_input(event))
+        {
+            if (event.kind != InputEvent::Kind::Key)
+            {
+                continue;
+            }
+            const wchar_t letter = event.character;
+            if (event.key == VK_UP || letter == L'k')
+            {
+                cursor = move_tweak_cursor(cursor, -1, view.items.size());
+                redraw = true;
+            }
+            else if (event.key == VK_DOWN || letter == L'j')
+            {
+                cursor = move_tweak_cursor(cursor, 1, view.items.size());
+                redraw = true;
+            }
+            else if (event.key == VK_RETURN || event.key == VK_RIGHT || letter == L'l')
+            {
+                return view.items.empty() ? -1 : static_cast<int>(cursor);
+            }
+            else if (event.key == VK_ESCAPE || event.key == VK_BACK ||
+                     event.key == VK_LEFT || letter == L'h')
+            {
+                return -1;
+            }
         }
     }
 }
 
-void Tui::pause(const std::string& message)
+int Tui::select_menu(const std::string& heading, const std::vector<std::string>& options,
+                     size_t initial, const std::string& body)
 {
-    read_input(message);
+    ListView view;
+    view.title = heading;
+    if (!body.empty())
+    {
+        view.body = {body};
+    }
+    for (const auto& option : options)
+    {
+        view.items.push_back({option, "", Tone::Muted, ""});
+    }
+    return select_list(view, initial);
+}
+
+bool Tui::confirm_display_mode()
+{
+    Tui* const tui = current_tui;
+    if (!tui)
+    {
+        return false;
+    }
+    bool keep = false;
+    size_t scroll = 0;
+    const ULONGLONG deadline = GetTickCount64() + 15000;
+    drop_queued_input();
+    while (GetTickCount64() < deadline && !tui->_shutting_down.load())
+    {
+        ListView view;
+        view.title = "Garder cet affichage ?";
+        view.body = {"Sans réponse, l'écran revient comme avant dans " +
+                     std::to_string((deadline - GetTickCount64() + 999) / 1000) + " s."};
+        view.items = {{"Revenir comme avant", "", Tone::Muted, ""},
+                      {"Garder", "", Tone::Muted, ""}};
+        const COORD size = console_size();
+        tui->present(Render::render_list(view, keep ? 1 : 0, scroll, size.X, size.Y,
+                                         tui->_theme));
+        wait_for_any({GetStdHandle(STD_INPUT_HANDLE)}, 250);
+        InputEvent event;
+        while (next_input(event))
+        {
+            if (event.kind != InputEvent::Kind::Key)
+            {
+                continue;
+            }
+            if (event.key == VK_DOWN || event.character == L'j')
+            {
+                keep = true;
+            }
+            else if (event.key == VK_UP || event.character == L'k')
+            {
+                keep = false;
+            }
+            else if (event.key == VK_RETURN)
+            {
+                return keep;
+            }
+            else if (event.key == VK_ESCAPE)
+            {
+                return false;
+            }
+        }
+    }
+    return false;
 }
 
 void Tui::select_default_profile()
 {
     const std::vector<std::string> profiles = get_profiles_list();
-    if (profiles.empty()) {
+    if (profiles.empty())
+    {
         _selected_profile.clear();
         _selected_profile_path.clear();
         return;
     }
     if (_selected_profile.empty() ||
         std::find(profiles.begin(), profiles.end(), _selected_profile) == profiles.end())
+    {
         _selected_profile = profiles.front();
+    }
     _selected_profile_path = load_profile_game_path(_selected_profile);
+}
+
+bool Tui::ensure_scan(const std::string& path)
+{
+    if (_optimizer.has_baseline_scan(path))
+    {
+        return true;
+    }
+    const int choice = select_menu("Analyser ce PC d'abord ?",
+        {"Analyser maintenant", "Continuer sans analyse", "Annuler"}, 0,
+        "Nebula repère ce qui est déjà optimisé, pour ne pas y toucher.");
+    if (choice < 0 || choice == 2)
+    {
+        return false;
+    }
+    if (choice == 0)
+    {
+        show_notice("Analyse", "Analyse en cours…");
+        if (!_optimizer.scan_saved(path))
+        {
+            set_home_message("Analyse impossible : " + french(_optimizer.saved_error()),
+                             Tone::Bad);
+            return false;
+        }
+    }
+    return true;
 }
 
 void Tui::startup_screen()
 {
-    MenuCursorGuard cursor_guard;
-    enum class Action { Play, Profiles, Windows, Scan, Tray, Retry, Exit };
-    std::vector<std::pair<Action, std::string>> actions = {
-        {Action::Play, _selected_profile.empty() ? "Create profile" :
-                       "Play / optimize"},
-        {Action::Profiles, "Profiles"},
-        {Action::Windows, "Optimize Windows"},
-        {Action::Scan, "Scan PC"},
-        {Action::Tray, "Hide to tray"}
-    };
-    if (_optimizer.recovery_blocked())
-        actions.push_back({Action::Retry, "Retry restore"});
-    actions.push_back({Action::Exit, "Exit"});
-    _home_cursor = (std::min)(_home_cursor, actions.size() - 1);
-    const auto settings=_optimizer.tweak_settings();
-    size_t base_count=0, saved_count=0;
-    for (const auto& item:settings) {
-        if (item.durable.base) ++base_count;
-        if (item.durable.saved) ++saved_count;
-    }
-    bool redraw = true;
-    size_t scroll = 0;
-    std::vector<std::string> previous_frame;
-    ULONGLONG next_scan = 0;
-    while (_is_running) {
-        if (redraw) {
-            update_layout();
-            CONSOLE_SCREEN_BUFFER_INFO info{};
-            size_t visible = actions.size();
-            const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
-            if (output != INVALID_HANDLE_VALUE &&
-                GetConsoleScreenBufferInfo(output, &info)) {
-                const int height = info.srWindow.Bottom - info.srWindow.Top + 1;
-                const int fixed = 8 + (_selected_profile.empty() ? 1 : 2) +
-                    (!_scan_message.empty() ? 1 : 0) +
-                    (!_optimizer.restoration_status().empty() ? 1 : 0);
-                visible = (std::min)(actions.size(), static_cast<size_t>(
-                    (std::max)(1, height-fixed)));
-            }
-            scroll = scroll_to_cursor(scroll, _home_cursor, visible);
-            std::ostringstream frame;
-            frame_output = &frame;
-            frame_line = 0;
-            title("");
-            if (_selected_profile.empty()) row("No profile", LIGHT_YELLOW);
-            else {
-                row("Profile: " + _selected_profile, LIGHT_GREEN);
-                row("Auto-detect: on", BRIGHT_BLACK);
-            }
-            divider();
-            for (size_t index=scroll;
-                 index<actions.size() && index<scroll+visible; ++index)
-                row(std::string(index == _home_cursor ? "> " : "  ") +
-                    actions[index].second,
-                    index == _home_cursor ? LIGHT_PURPLE : WHITE);
-            divider();
-            row("[J/K or arrows] Move  [Enter/L] Select  [Esc] Tray",
-                BRIGHT_BLACK);
-            row(std::string("Admin: ") + (elevated() ? "on" : "off") +
-                "  |  Base: " + std::to_string(base_count) +
-                "  |  Saved: " + std::to_string(saved_count), LIGHT_CYAN);
-            if (!_scan_message.empty()) row(_scan_message, LIGHT_YELLOW);
-            if (!_optimizer.restoration_status().empty())
-                row(_optimizer.restoration_status(),
-                    _optimizer.restoration_succeeded() ? LIGHT_GREEN : LIGHT_RED);
-            bottom_border();
-            frame_output = &std::cout;
-            present_frame(frame.str(), previous_frame);
-            redraw = false;
+    enum class Action { Retry, Play, Windows, Scan, Latency, Mouse, Profiles, Exit };
+    std::vector<Action> actions;
+    Render::HomeView view;
+    const auto load = [&]()
+    {
+        const auto settings = _optimizer.tweak_settings();
+        const bool blocked = _optimizer.recovery_blocked();
+        const bool no_profile = _selected_profile.empty();
+        view.profile = no_profile ? "Aucun profil" : _selected_profile;
+        view.state = blocked ? "À restaurer" : no_profile ? "Profil à créer" : "Prêt";
+        view.state_tone = blocked ? Tone::Bad : no_profile ? Tone::Warn : Tone::Good;
+        view.total = settings.size();
+        view.already = view_counts(settings, false).already;
+        view.chosen = static_cast<size_t>(std::count_if(settings.begin(), settings.end(),
+            [](const Optimizer::TweakSetting& setting)
+            {
+                return setting.enabled;
+            }));
+        view.items.clear();
+        actions.clear();
+        const auto add = [&](Action action, const char* label, const char* detail)
+        {
+            actions.push_back(action);
+            view.items.push_back({label, "", Tone::Muted, detail});
+        };
+        if (blocked)
+        {
+            add(Action::Retry, "Réessayer la restauration", "Remet vos réglages d'origine");
         }
-        if (_tray->stop_requested()) {
+        add(Action::Play, no_profile ? "Créer un profil" : "Optimiser et jouer",
+            no_profile ? "Choisissez votre jeu" : "Applique vos réglages, puis lance le jeu");
+        add(Action::Windows, "Optimiser Windows seul", "Sans lancer de jeu");
+        add(Action::Scan, "Analyser ce PC", "Repère ce qui est déjà optimisé");
+        add(Action::Latency, "Bilan latence", "Vérifie sans rien changer");
+        add(Action::Mouse, "Test souris", "Mesure la régularité et les clics");
+        add(Action::Profiles, "Profils", "Changer de jeu");
+        add(Action::Exit, "Quitter", "");
+        _home_cursor = (std::min)(_home_cursor, actions.size() - 1);
+    };
+    const auto run = [&](Action action)
+    {
+        const bool blocked = _optimizer.recovery_blocked();
+        const bool needs_recovery = blocked && (action == Action::Windows ||
+            action == Action::Scan || (action == Action::Play && !_selected_profile.empty()));
+        if (needs_recovery)
+        {
+            set_home_message("Remettez d'abord vos réglages : Réessayer la restauration.",
+                             Tone::Bad);
+            return false;
+        }
+        _home_message.clear();
+        switch (action)
+        {
+        case Action::Retry:
+            show_notice("Restauration", "Restauration en cours…");
+            _optimizer.retry_recovery();
+            set_home_message(_optimizer.recovery_blocked() ?
+                "Restauration impossible : " + french(_optimizer.restoration_status()) :
+                "Restauration terminée",
+                _optimizer.recovery_blocked() ? Tone::Bad : Tone::Good);
+            return false;
+        case Action::Play:
+            if (_selected_profile.empty())
+            {
+                _current_screen = CREATE_PROFILE;
+                return true;
+            }
+            if (!ensure_scan(_selected_profile_path))
+            {
+                return false;
+            }
+            _launch_path = _selected_profile_path;
+            _attach_only = false;
+            _current_screen = LAUNCH_GAME;
+            return true;
+        case Action::Windows:
+            if (!ensure_scan(""))
+            {
+                return false;
+            }
+            _launch_path.clear();
+            _attach_only = false;
+            _current_screen = LAUNCH_GAME;
+            return true;
+        case Action::Scan:
+            show_notice("Analyse", "Analyse en cours…");
+            if (_optimizer.scan_saved(_selected_profile_path))
+            {
+                const size_t already = view_counts(_optimizer.tweak_settings(), false).already;
+                set_home_message("Analyse terminée : " + std::to_string(already) +
+                    " réglages déjà optimisés, Nebula n'y touchera pas.", Tone::Good);
+            }
+            else
+            {
+                set_home_message("Analyse impossible : " + french(_optimizer.saved_error()),
+                                 Tone::Bad);
+            }
+            return false;
+        case Action::Latency:
+            latency_screen();
+            return false;
+        case Action::Mouse:
+            mouse_test_screen();
+            return false;
+        case Action::Profiles:
+            _current_screen = PROFILE_SELECT;
+            return true;
+        case Action::Exit:
+            _current_screen = EXIT;
+            return true;
+        }
+        return false;
+    };
+
+    load();
+    size_t scroll = 0;
+    bool redraw = true;
+    ULONGLONG next_scan = 0;
+    bool deferred = false;
+    while (_is_running)
+    {
+        if (_shutting_down.load() || _tray->quit_requested())
+        {
             _current_screen = EXIT;
             return;
         }
-        if (_tray->show_requested()) {
-            HWND window = GetConsoleWindow();
-            if (window) {
-                ShowWindow(window, SW_SHOW);
-                ShowWindow(window, SW_RESTORE);
-                SetForegroundWindow(window);
-            }
+        _tray->take_stop();
+        if (_tray->show_requested())
+        {
+            show_window();
         }
-        HWND window = GetConsoleWindow();
-        if (window && IsIconic(window))
-            ShowWindow(window, SW_HIDE);
-        if (_kbhit()) {
-            const MenuKey key = read_menu_key();
-            if (key == MenuKey::Up || key == MenuKey::Down) {
-                _home_cursor = move_tweak_cursor(_home_cursor,
-                    key == MenuKey::Up ? -1 : 1, actions.size());
-                redraw = true;
-            } else if (key == MenuKey::Back || key == MenuKey::Left) {
-                if (window) ShowWindow(window, SW_HIDE);
-            } else if (key == MenuKey::Select || key == MenuKey::Right) {
-                switch (actions[_home_cursor].first) {
-                case Action::Play:
-                    if (_optimizer.recovery_blocked()) {
-                        _scan_message = "Recovery required before optimization";
-                        redraw = true;
-                    } else if (_selected_profile.empty()) {
-                        _current_screen = CREATE_PROFILE;
-                        return;
-                    } else {
-                        if (!_optimizer.has_baseline_scan(_selected_profile_path)) {
-                            const int choice=select_menu("Create baseline scan?",
-                                {"Scan now", "Continue without scan", "Cancel"});
-                            if (choice<0 || choice==2) {redraw=true; break;}
-                            if (choice==0 && !_optimizer.scan_saved(
-                                    _selected_profile_path)) {
-                                _scan_message="Scan failed: "+_optimizer.saved_error();
-                                redraw=true; break;
-                            }
-                        }
-                        _launch_path = _selected_profile_path;
-                        _attach_only = false;
-                        _current_screen = LAUNCH_GAME;
-                        return;
-                    }
-                    break;
-                case Action::Profiles:
-                    _current_screen = PROFILE_SELECT;
-                    return;
-                case Action::Windows:
-                    if (_optimizer.recovery_blocked()) {
-                        _scan_message = "Recovery required before optimization";
-                        redraw = true;
-                    } else {
-                        if (!_optimizer.has_baseline_scan()) {
-                            const int choice=select_menu("Create baseline scan?",
-                                {"Scan now", "Continue without scan", "Cancel"});
-                            if (choice<0 || choice==2) {redraw=true; break;}
-                            if (choice==0 && !_optimizer.scan_saved("")) {
-                                _scan_message="Scan failed: "+_optimizer.saved_error();
-                                redraw=true; break;
-                            }
-                        }
-                        _launch_path.clear();
-                        _attach_only = false;
-                        _current_screen = LAUNCH_GAME;
-                        return;
-                    }
-                    break;
-                case Action::Scan:
-                    _scan_message = _optimizer.recovery_blocked() ?
-                        "Recovery required before scan" :
-                        _optimizer.scan_saved(_selected_profile_path) ?
-                        "Scan complete" : "Scan failed: " + _optimizer.saved_error();
-                    _current_screen = STARTUP;
-                    return;
-                case Action::Tray:
-                    if (window) ShowWindow(window, SW_HIDE);
-                    break;
-                case Action::Retry:
-                    _optimizer.retry_recovery();
-                    _current_screen = STARTUP;
-                    return;
-                case Action::Exit:
-                    _current_screen = EXIT;
-                    return;
-                }
-            }
+        const bool hidden = window_hidden();
+        if (!hidden && (redraw || size_changed()))
+        {
+            view.message = _home_message;
+            view.message_tone = _home_tone;
+            const COORD size = console_size();
+            present(Render::render_home(view, _home_cursor, scroll, size.X, size.Y, _theme));
+            redraw = false;
         }
         const ULONGLONG now = GetTickCount64();
-        if (!_optimizer.recovery_blocked() &&
-            !_selected_profile_path.empty() && now >= next_scan) {
-            const bool running = _optimizer.is_game_active(_selected_profile_path);
-            if (!running)
+        if (now >= next_scan)
+        {
+            // Some values can only go back once the game is closed.
+            const bool waiting = !_optimizer.settle_deferred();
+            if (deferred && !waiting)
+            {
+                set_home_message(french(_optimizer.restoration_status()),
+                                 _optimizer.recovery_blocked() ? Tone::Bad : Tone::Good);
+                load();
+                redraw = true;
+            }
+            deferred = waiting;
+        }
+        if (!_optimizer.recovery_blocked() && !_selected_profile_path.empty() &&
+            now >= next_scan)
+        {
+            if (!_optimizer.is_game_active(_selected_profile_path))
+            {
                 _suppress_auto_attach = false;
-            else if (!_suppress_auto_attach) {
-                if (!_optimizer.has_baseline_scan(_selected_profile_path)) {
-                    _scan_message = "Scan PC before the first auto-attach";
-                    redraw = true;
-                } else {
+            }
+            else if (!_suppress_auto_attach)
+            {
+                if (_optimizer.has_baseline_scan(_selected_profile_path))
+                {
+                    _home_message.clear();
                     _launch_path = _selected_profile_path;
                     _attach_only = true;
                     _current_screen = LAUNCH_GAME;
                     return;
                 }
+                const std::string text = "Jeu détecté : lancez Analyser ce PC une première fois.";
+                redraw = redraw || _home_message != text;
+                set_home_message(text, Tone::Warn);
             }
+        }
+        if (now >= next_scan)
+        {
             next_scan = now + 2500;
         }
-        wait_for_menu_key(100);
+        if (redraw && !hidden)
+        {
+            continue;
+        }
+        wait_for_any({GetStdHandle(STD_INPUT_HANDLE), _tray->wake()}, hidden ? 2500 : 250);
+        InputEvent event;
+        while (next_input(event))
+        {
+            if (event.kind != InputEvent::Kind::Key)
+            {
+                continue;
+            }
+            const wchar_t letter = event.character;
+            if (event.key == VK_UP || letter == L'k')
+            {
+                _home_cursor = move_tweak_cursor(_home_cursor, -1, actions.size());
+                redraw = true;
+            }
+            else if (event.key == VK_DOWN || letter == L'j')
+            {
+                _home_cursor = move_tweak_cursor(_home_cursor, 1, actions.size());
+                redraw = true;
+            }
+            else if (letter == L'm')
+            {
+                hide_window();
+            }
+            else if (event.key == VK_RETURN || event.key == VK_RIGHT || letter == L'l')
+            {
+                if (run(actions[_home_cursor]))
+                {
+                    return;
+                }
+                drop_queued_input();
+                load();
+                redraw = true;
+            }
+        }
+    }
+}
+
+void Tui::latency_screen()
+{
+    show_notice("Bilan latence", "Analyse en cours…");
+    const std::vector<LatencyCheck::Item> items = LatencyCheck::run();
+    drop_queued_input();
+    ListView view;
+    view.title = "Bilan latence";
+    view.max_width = 100;
+    view.hints = {{"↑↓", "Choisir"}, {"Échap", "Retour"}};
+    size_t improve = 0;
+    for (const auto& item : items)
+    {
+        const bool good = item.verdict == LatencyCheck::Verdict::Good;
+        const bool better = item.verdict == LatencyCheck::Verdict::Improve;
+        improve += better ? 1 : 0;
+        const std::string verdict = good ? "Bon" : better ? "À améliorer" : "À vérifier";
+        view.items.push_back({item.label, verdict,
+            good ? Tone::Good : better ? Tone::Warn : Tone::Muted,
+            (item.value.empty() ? "" : item.value + ". ") + item.advice});
+    }
+    view.body = {items.empty() ? "Aucune information disponible sur ce PC." :
+        "Rien n'est modifié ici. " + (improve ? std::to_string(improve) +
+        (improve > 1 ? " points à améliorer." : " point à améliorer.") :
+        std::string("Aucun point à améliorer trouvé."))};
+    select_list(view);
+}
+
+void Tui::mouse_test_screen()
+{
+    while (!_shutting_down.load())
+    {
+        show_notice("Test souris",
+            "Bougez la souris et cliquez dans la fenêtre de test. Échap pour finir.");
+        const InputTest::Result result = InputTest::run();
+        drop_queued_input();
+        ListView view;
+        view.title = "Test souris";
+        if (!result.error.empty())
+        {
+            view.body = {"Test impossible : " + result.error};
+        }
+        else if (!result.measured && !result.clicks)
+        {
+            view.body = {"Pas assez de mouvement pour mesurer la souris."};
+        }
+        else
+        {
+            if (result.measured)
+            {
+                std::ostringstream interval;
+                interval << std::fixed << std::setprecision(2) << result.interval_p99_ms;
+                view.body.push_back("Fréquence de la souris : " +
+                                    std::to_string(result.polling_hz) + " Hz");
+                view.body.push_back("99 % des signaux espacés de moins de " +
+                                    interval.str() + " ms");
+            }
+            view.body.push_back("Clics : " + std::to_string(result.clicks));
+            view.body.push_back("Doubles clics suspects : " +
+                                std::to_string(result.suspicious_double_clicks));
+            if (result.suspicious_double_clicks)
+            {
+                view.body.push_back("Un bouton usé peut envoyer deux clics pour un seul appui.");
+            }
+        }
+        view.body.push_back("Ce test mesure l'écart entre les signaux reçus par Windows, "
+                            "pas le délai réel d'un clic.");
+        view.items = {{"Retour", "", Tone::Muted, ""}, {"Refaire le test", "", Tone::Muted, ""}};
+        if (select_list(view) != 1)
+        {
+            return;
+        }
     }
 }
 
 bool Tui::background_apps_screen()
 {
     bool added = false;
-    while (true) {
-        if ((_optimizer.has_game_process() || _optimizer.is_waiting_for_game()) &&
-            !_optimizer.is_game_running()) return added;
-        const auto& selected = _background_apps.selected();
-        std::vector<std::string> options;
-        for (const auto& path : selected) {
-            const auto offset = path.find_last_of("\\/");
-            const auto name = path.substr(
-                offset == std::string::npos ? 0 : offset + 1);
-            options.push_back("[x] " + name);
-        }
-        options.push_back("+ Running app");
-        options.push_back("+ Enter .exe path");
-        options.push_back("Back");
-        const int choice = select_menu("Close on optimize  (" +
-            std::to_string(selected.size()) + " selected)", options,
-            selected.size());
-        if (choice < 0 || static_cast<size_t>(choice) == options.size()-1)
+    while (true)
+    {
+        if (_tray->stop_pending() || _shutting_down.load() ||
+            ((_optimizer.has_game_process() || _optimizer.is_waiting_for_game()) &&
+             !_optimizer.is_game_running()))
+        {
             return added;
-        if (static_cast<size_t>(choice) < selected.size()) {
-            const auto path = selected[static_cast<size_t>(choice)];
-            if (select_menu("Remove " + std::filesystem::path(path).filename().string() +
-                            "?", {"Keep", "Remove"}) == 1) {
-                for (size_t index = 0; index < selected.size(); ++index)
-                    if (selected[index] == path) {
-                        _background_apps.remove(index);
-                        break;
-                    }
+        }
+        const auto& selected = _background_apps.selected();
+        ListView view;
+        view.title = "Applis à fermer au lancement";
+        view.body = {"Nebula leur demande de se fermer normalement. "
+                     "Elles ne sont pas relancées ensuite."};
+        for (const auto& path : selected)
+        {
+            const auto offset = path.find_last_of("\\/");
+            view.items.push_back({path.substr(offset == std::string::npos ? 0 : offset + 1),
+                                  "Choisie", Tone::Good, ""});
+        }
+        view.items.push_back({"Ajouter une appli ouverte", "", Tone::Muted, ""});
+        view.items.push_back({"Ajouter un fichier .exe", "", Tone::Muted, ""});
+        view.items.push_back({"Retour", "", Tone::Muted, ""});
+        const int choice = select_list(view, selected.size());
+        if (choice < 0 || static_cast<size_t>(choice) == view.items.size() - 1)
+        {
+            return added;
+        }
+        const size_t picked = static_cast<size_t>(choice);
+        if (picked < selected.size())
+        {
+            if (select_menu("Retirer " + view.items[picked].label + " ?",
+                            {"Garder", "Retirer"}) == 1)
+            {
+                _background_apps.remove(picked);
             }
-        } else if (static_cast<size_t>(choice) == selected.size()) {
-            const auto all = _background_apps.running();
-            std::vector<std::string> running_options;
-            for (const auto& app : all)
-                running_options.push_back("+ " + app.name + "  ~" +
-                    std::to_string(app.working_set_bytes / (1024 * 1024)) +
-                    " MB");
-            running_options.push_back("Back");
-            const int picked = select_menu("Running apps", running_options);
-            if (picked >= 0 && static_cast<size_t>(picked) < all.size()) {
-                const bool okay = _background_apps.add(all[picked].path);
-                added = added || okay;
-                if (!okay) pause("Could not add app. Press Enter...");
+            continue;
+        }
+        bool okay = true;
+        if (picked == selected.size())
+        {
+            show_notice(view.title, "Recherche des applis ouvertes…");
+            const auto running = _background_apps.running();
+            ListView open;
+            open.title = "Applis ouvertes";
+            for (const auto& app : running)
+            {
+                open.items.push_back({app.name, std::to_string(
+                    app.working_set_bytes / (1024 * 1024)) + " Mo", Tone::Muted, ""});
             }
-        } else {
-            std::string path = read_input("App .exe:");
-            if (path.size() >= 2 && path.front() == '"' && path.back() == '"')
-                path = path.substr(1, path.size() - 2);
-            if (!path.empty()) {
-                const bool okay = _background_apps.add(path);
-                added = added || okay;
-                if (!okay) pause("Invalid or protected app. Press Enter...");
+            open.items.push_back({"Retour", "", Tone::Muted, ""});
+            const int app = select_list(open);
+            if (app < 0 || static_cast<size_t>(app) >= running.size())
+            {
+                continue;
             }
+            okay = _background_apps.add(running[static_cast<size_t>(app)].path);
+        }
+        else
+        {
+            const std::string path = read_input("Ajouter un fichier .exe",
+                "Glissez le fichier dans cette fenêtre, puis Entrée. Laissez vide pour annuler.",
+                "Fichier :");
+            if (path.empty())
+            {
+                continue;
+            }
+            okay = _background_apps.add(path);
+        }
+        added = added || okay;
+        if (!okay)
+        {
+            select_menu("Appli non ajoutée", {"Retour"}, 0,
+                "Elle est introuvable, déjà choisie, ou protégée par Windows ou l'anti-triche.");
         }
     }
 }
@@ -1395,24 +1894,36 @@ bool Tui::background_apps_screen()
 void Tui::profiles_screen()
 {
     const std::vector<std::string> profiles = get_profiles_list();
-    std::vector<std::string> options;
+    ListView view;
+    view.title = "Profils";
     size_t initial = 0;
-    for (size_t index = 0; index < profiles.size(); ++index) {
-        if (profiles[index] == _selected_profile) initial = index;
-        options.push_back(profiles[index] +
-                          (profiles[index] == _selected_profile ? "  ACTIVE" : ""));
+    for (size_t index = 0; index < profiles.size(); ++index)
+    {
+        const bool active = profiles[index] == _selected_profile;
+        initial = active ? index : initial;
+        view.items.push_back({profiles[index], active ? "Actif" : "", Tone::Good, ""});
     }
-    options.push_back("New profile");
-    if (!profiles.empty()) options.push_back("Delete profile");
-    options.push_back("Back");
-    const int choice = select_menu("Profiles", options, initial);
-    if (choice < 0 || static_cast<size_t>(choice) == options.size() - 1) {
+    view.items.push_back({"Nouveau profil", "", Tone::Muted, ""});
+    if (!profiles.empty())
+    {
+        view.items.push_back({"Supprimer un profil", "", Tone::Muted, ""});
+    }
+    view.items.push_back({"Retour", "", Tone::Muted, ""});
+    const int choice = select_list(view, initial);
+    if (choice < 0 || static_cast<size_t>(choice) == view.items.size() - 1)
+    {
         _current_screen = STARTUP;
-    } else if (static_cast<size_t>(choice) == profiles.size()) {
+    }
+    else if (static_cast<size_t>(choice) == profiles.size())
+    {
         _current_screen = CREATE_PROFILE;
-    } else if (static_cast<size_t>(choice) > profiles.size()) {
+    }
+    else if (static_cast<size_t>(choice) > profiles.size())
+    {
         delete_profile_flow();
-    } else {
+    }
+    else
+    {
         _selected_profile = profiles[static_cast<size_t>(choice)];
         _selected_profile_path = load_profile_game_path(_selected_profile);
         _suppress_auto_attach = false;
@@ -1422,85 +1933,94 @@ void Tui::profiles_screen()
 
 void Tui::create_profile_screen()
 {
-    clear_screen();
-    title("New profile");
-    row("Name + game .exe",WHITE);
-    row("Drag the .exe into this window",BRIGHT_BLACK);
-    bottom_border();
-
-    const std::string name = read_input("Name:");
-    if (name.empty()) {
-        _current_screen = PROFILE_SELECT;
+    _current_screen = STARTUP;
+    const std::string name = read_input("Nouveau profil",
+        "Donnez un nom au profil. Laissez vide pour annuler.", "Nom :");
+    if (name.empty() || _shutting_down.load())
+    {
         return;
     }
-
-    std::string path = read_input("Game .exe:");
-    if (path.size() >= 2 && path.front() == '"' && path.back() == '"')
-        path = path.substr(1, path.size() - 2);
-
-    if (!std::filesystem::exists(path) ||
-        std::filesystem::is_directory(path) ||
-        std::filesystem::path(path).extension() != ".exe") {
-        std::cout << LIGHT_RED << "\n  Invalid .exe.\n" << RESET;
-        pause();
-        _current_screen = CREATE_PROFILE;
+    const std::string path = read_input("Nouveau profil",
+        "Glissez le fichier .exe du jeu dans cette fenêtre, puis Entrée. "
+        "Laissez vide pour annuler.", "Jeu :");
+    if (path.empty() || _shutting_down.load())
+    {
         return;
     }
-
-    if (!create_profile(name, path)) {
-        std::cout << LIGHT_RED << "\n  Could not save profile.\n" << RESET;
-        pause();
-        _current_screen = PROFILE_SELECT;
+    bool valid = false;
+    try
+    {
+        std::error_code error;
+        const std::filesystem::path file(path);
+        valid = std::filesystem::is_regular_file(file, error) && !error &&
+                _wcsicmp(file.extension().wstring().c_str(), L".exe") == 0;
+    }
+    catch (const std::exception&)
+    {
+        valid = false;
+    }
+    if (!valid)
+    {
+        if (select_menu("Fichier non valide", {"Réessayer", "Annuler"}, 0,
+                "Choisissez le fichier .exe du jeu, pas un raccourci.") == 0)
+        {
+            _current_screen = CREATE_PROFILE;
+        }
         return;
     }
-
+    if (!create_profile(name, path))
+    {
+        set_home_message("Profil non créé : ce nom existe peut-être déjà.", Tone::Bad);
+        return;
+    }
     _selected_profile = name;
     _selected_profile_path = path;
-    std::cout << LIGHT_GREEN << BOLD << "\n  Profile saved.\n" << RESET;
-    pause();
-    _current_screen = STARTUP;
+    set_home_message("Profil créé.", Tone::Good);
 }
 
 void Tui::delete_profile_flow()
 {
+    _current_screen = PROFILE_SELECT;
     const std::vector<std::string> profiles = get_profiles_list();
-    if (profiles.empty()) {
-        _current_screen = PROFILE_SELECT;
+    std::vector<std::string> options(profiles.begin(), profiles.end());
+    options.push_back("Retour");
+    const int choice = select_menu("Supprimer un profil", options);
+    if (choice < 0 || static_cast<size_t>(choice) >= profiles.size())
+    {
         return;
     }
-    std::vector<std::string> options(profiles.begin(), profiles.end());
-    options.push_back("Back");
-    const int choice = select_menu("Delete profile", options);
-    if (choice >= 0 && static_cast<size_t>(choice) < profiles.size()) {
-        const auto& name = profiles[static_cast<size_t>(choice)];
-        if (select_menu("Delete " + name + "?", {"Keep", "Delete"}) == 1 &&
-            delete_profile(name)) {
-            if (_selected_profile == name) _selected_profile.clear();
-            select_default_profile();
+    const auto& name = profiles[static_cast<size_t>(choice)];
+    if (select_menu("Supprimer " + name + " ?", {"Garder", "Supprimer"}, 0,
+                    "Le jeu n'est pas supprimé.") == 1 && delete_profile(name))
+    {
+        if (_selected_profile == name)
+        {
+            _selected_profile.clear();
         }
+        select_default_profile();
     }
-    _current_screen = PROFILE_SELECT;
 }
 
 void Tui::launch_current_mode()
 {
-    clear_screen();
-    title("Starting");
-    row(_launch_path.empty() ? "Windows only" :
-        "Game: " + shorten_path(_launch_path, 55), LIGHT_CYAN);
-    bottom_border();
-
-    if (_optimizer.optimize(_launch_path, !_attach_only)) {
-        _closed_apps_summary = _background_apps.close_selected(_launch_path);
+    show_notice(_launch_path.empty() ? "Optimisation de Windows" : "Optimisation et lancement",
+                "Application de vos réglages…");
+    if (start_session(_launch_path, !_attach_only))
+    {
+        _closed_apps_summary = {};
+        if (!_background_apps.selected().empty())
+        {
+            show_notice("Optimisation", "Fermeture des applis choisies…");
+            _closed_apps_summary = _background_apps.close_selected(_launch_path);
+        }
         _restore_notice_sent.store(false);
+        drop_queued_input();
         _current_screen = OPTIMIZATION_MONITOR;
         return;
     }
-
-    if (!_attach_only) {
-        std::cout << LIGHT_RED << "\n  " << _optimizer.last_error() << "\n" << RESET;
-        pause();
-    }
+    set_home_message("Session non démarrée : " + french(_optimizer.last_error()), Tone::Bad);
+    // Without this, a game that cannot be attached would be retried forever.
+    _suppress_auto_attach = _attach_only;
     _current_screen = STARTUP;
 }
 
@@ -1508,24 +2028,25 @@ void Tui::optimization_monitor_screen()
 {
     const int original_thread_priority = GetThreadPriority(GetCurrentThread());
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
-    CONSOLE_CURSOR_INFO original_cursor{};
-    GetConsoleCursorInfo(console, &original_cursor);
-    CONSOLE_CURSOR_INFO hidden_cursor = original_cursor;
-    hidden_cursor.bVisible = FALSE;
-    SetConsoleCursorInfo(console, &hidden_cursor);
-    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD original_input_mode = 0;
-    const bool mouse_enabled = input != INVALID_HANDLE_VALUE &&
-        GetConsoleMode(input, &original_input_mode) &&
-        SetConsoleMode(input, (original_input_mode | ENABLE_MOUSE_INPUT |
-                               ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE);
-    HWND console_window = GetConsoleWindow();
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD input_mode = 0;
+    const bool mouse_enabled = GetConsoleMode(input, &input_mode) &&
+        SetConsoleMode(input, input_mode | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS);
     TrayIcon& tray = *_tray;
+    tray.set_active(true);
     NativeLatencyCapture latency;
     SelfCompetitionQos self_qos;
-    enum class BenchmarkStage { Idle, BaselineWarmup, BaselineCapture,
-                                OptimizedWarmup, OptimizedCapture };
+    GpuMonitor gpu;
+    _dialog_tick = [&latency]()
+    {
+        latency.poll();
+    };
+
+    enum class BenchmarkStage
+    {
+        Idle, BaselineWarmup, BaselineCapture, OptimizedWarmup, OptimizedCapture
+    };
+    constexpr size_t BENCHMARK_RUNS = 5;
     BenchmarkStage benchmark_stage = BenchmarkStage::Idle;
     ULONGLONG benchmark_deadline = 0;
     DWORD benchmark_pid = 0;
@@ -1536,645 +2057,805 @@ void Tui::optimization_monitor_screen()
     const ULONGLONG started = GetTickCount64();
     bool active = true;
     bool game_ended = false;
-    bool expanded = true;
-    bool actions_focused = false;
-    size_t action_cursor = 0;
-    size_t selected_category = 0;
-    size_t selected_tweak = 0;
+    std::string session_error;
+    size_t category = 0;
+    size_t cursor = 0;
     size_t scroll = 0;
-    size_t visible_rows = 8;
-    SHORT carousel_y = 0;
-    CarouselLayout carousel;
-    std::string tweak_message;
+    std::string message;
+    Tone message_tone = Tone::Warn;
+    ULONGLONG message_until = 0;
+    ULONGLONG value_deadline = 0;
+    Render::Frame frame;
+    Render::SessionView view;
+
     ULONGLONG previous_idle = 0;
     ULONGLONG previous_total = 0;
-    ULONGLONG previous_self = 0;
-    double cpu_percent = 0.0;
-    double nebula_percent = 0.0;
-    std::vector<Optimizer::TweakSetting> cached_settings;
-    bool cached_has_game = false;
-    bool cached_waiting = false;
-    bool cached_game_running = false;
-    DWORD cached_game_pid = 0;
-    std::string cached_game_status;
-    std::vector<std::string> previous_frame;
-    const auto refresh_optimizer_cache = [&]() {
-        cached_has_game = _optimizer.has_game_process();
-        cached_waiting = _optimizer.is_waiting_for_game();
-        cached_game_running = _optimizer.is_game_running();
-        cached_game_pid = _optimizer.game_pid();
-        cached_game_status = _optimizer.game_status();
-        cached_settings = _optimizer.tweak_settings();
-    };
-    const auto apply_live_changes = [&](SHORT y) {
-        BusyIndicator busy(console, static_cast<SHORT>(box_margin + 2), y,
-                           "Applying");
-        _optimizer.restore();
-        const bool success = _optimizer.restoration_succeeded() &&
-                             _optimizer.optimize(_launch_path, false);
-        tweak_message = success ? "Changes applied" :
-                                  "Could not apply changes";
-        previous_frame.clear();
-        return success;
-    };
-    refresh_optimizer_cache();
-    while (active) {
-        refresh_optimizer_cache();
-        if (tray.stop_requested())
-            break;
-        if (tray.show_requested() && console_window) {
-            ShowWindow(console_window, SW_SHOW);
-            ShowWindow(console_window, SW_RESTORE);
-            SetForegroundWindow(console_window);
-        }
-        if (console_window && IsIconic(console_window))
-            ShowWindow(console_window, SW_HIDE);
-        CONSOLE_SCREEN_BUFFER_INFO screen_info{};
-        if (GetConsoleScreenBufferInfo(console, &screen_info)) {
-            const int height = screen_info.srWindow.Bottom -
-                               screen_info.srWindow.Top + 1;
-            const bool show_apps = !_background_apps.selected().empty() ||
-                _closed_apps_summary.closed || _closed_apps_summary.skipped ||
-                _closed_apps_summary.failed;
-            visible_rows=static_cast<size_t>((std::max)(1,(std::min)(8,
-                height-(tweak_message.empty() ? 23 : 24)-
-                (show_apps ? 1 : 0))));
-        }
-        update_layout();
-        if (expanded)
-            scroll = scroll_to_cursor(scroll, selected_tweak, visible_rows);
-        if ((cached_has_game || cached_waiting) && !cached_game_running) {
-            game_ended = true;
-            break;
-        }
+    ULONGLONG last_sample = 0;
+    ULONGLONG last_gpu_sample = 0;
 
-        if (console_window && !IsWindowVisible(console_window)) {
-            self_qos.set_background(true);
-            Sleep(1500);
-            continue;
-        }
-        self_qos.set_background(false);
-        latency.poll();
-        PresentMonMetrics completed{};
-        if (benchmark_stage != BenchmarkStage::Idle && latency.take_result(completed)) {
-            if (completed.state != PresentMonDataState::Valid) {
-                benchmark_status = "A/B stopped: invalid PresentMon data";
-                if (!_optimizer.is_optimized()) _optimizer.optimize(_launch_path, false);
-                benchmark_stage = BenchmarkStage::Idle;
-            } else if (benchmark_stage == BenchmarkStage::BaselineCapture) {
-                benchmark_before.push_back(completed);
-                if (!_optimizer.optimize(_launch_path, false)) {
-                    benchmark_status = "A/B stopped: session could not restart";
-                    benchmark_stage = BenchmarkStage::Idle;
-                } else {
-                    benchmark_stage = BenchmarkStage::OptimizedWarmup;
-                    benchmark_deadline = GetTickCount64() + 5000;
-                    benchmark_status = "A/B: optimized warm-up";
-                }
-            } else if (benchmark_stage == BenchmarkStage::OptimizedCapture) {
-                benchmark_after.push_back(completed);
-                ++benchmark_run;
-                if (benchmark_run >= 5) {
-                    benchmark_status = benchmark_comparison(benchmark_before, benchmark_after);
-                    save_benchmark_report(benchmark_before, benchmark_after,
-                        _optimizer.tweak_settings(), _optimizer.failed_tweaks());
-                    const bool passed = benchmark_passed(benchmark_before,
-                                                         benchmark_after);
-                    _optimizer.record_local_validation(passed);
-                    benchmark_status += passed ? "  validated" : "  not validated";
-                    benchmark_stage = BenchmarkStage::Idle;
-                } else {
-                    _optimizer.restore();
-                    benchmark_stage = BenchmarkStage::BaselineWarmup;
-                    benchmark_deadline = GetTickCount64() + 5000;
-                    benchmark_status = "A/B: baseline warm-up " +
-                        std::to_string(benchmark_run + 1) + "/5";
+    std::vector<Optimizer::TweakSetting> settings = _optimizer.tweak_settings();
+    bool waiting = false;
+    DWORD game_pid = 0;
+    HANDLE game = nullptr;
+    DWORD game_handle_pid = 0;
+
+    const auto say = [&](const std::string& text, Tone tone = Tone::Warn)
+    {
+        message = text;
+        message_tone = tone;
+        message_until = GetTickCount64() + 5000;
+    };
+    const auto busy = [&]()
+    {
+        return benchmark_stage != BenchmarkStage::Idle;
+    };
+    const auto current_rows = [&]()
+    {
+        std::vector<size_t> rows;
+        if (category == SAVED_TAB)
+        {
+            for (size_t index = 0; index < settings.size(); ++index)
+            {
+                if (settings[index].durable.saved)
+                {
+                    rows.push_back(index);
                 }
             }
+            return rows;
         }
-        if (benchmark_stage == BenchmarkStage::BaselineWarmup &&
-            GetTickCount64() >= benchmark_deadline) {
-            if (latency.start(benchmark_pid)) {
-                benchmark_stage = BenchmarkStage::BaselineCapture;
-                benchmark_status = "A/B: baseline capture " +
-                    std::to_string(benchmark_run + 1) + "/5";
-            }
-        } else if (benchmark_stage == BenchmarkStage::OptimizedWarmup &&
-                   GetTickCount64() >= benchmark_deadline) {
-            if (latency.start(benchmark_pid)) {
-                benchmark_stage = BenchmarkStage::OptimizedCapture;
-                benchmark_status = "A/B: optimized capture " +
-                    std::to_string(benchmark_run + 1) + "/5";
-            }
+        rows = tweaks_in_category(settings, TWEAK_CATEGORIES[category]);
+        if (category == APPS_TAB)
+        {
+            rows.insert(rows.begin(), CLOSE_APPS_ROW);
         }
+        return rows;
+    };
+    const auto select_category = [&](size_t next)
+    {
+        category = next;
+        cursor = 0;
+        scroll = 0;
+    };
 
+    const auto draw = [&](bool paused)
+    {
+        const std::vector<size_t> rows = current_rows();
+        cursor = move_tweak_cursor(cursor, 0, rows.size());
+        const ViewCounts counts = view_counts(settings);
+        const ULONGLONG seconds = (GetTickCount64() - started) / 1000;
+        std::ostringstream uptime;
+        uptime << std::setfill('0') << std::setw(2) << seconds / 3600 << ":"
+               << std::setw(2) << (seconds / 60) % 60 << ":" << std::setw(2) << seconds % 60;
+        view.uptime = paused ? "Affichage en pause pendant le jeu" : uptime.str();
+        view.status = waiting ? "En attente du jeu" : game_pid || busy() ? "Jeu en cours" :
+                      "Windows optimisé";
+        view.status_tone = waiting ? Tone::Warn : Tone::Good;
+        view.active = counts.applied + counts.already;
+        view.failed = counts.failed;
+        view.total = settings.size();
+        view.tab = category;
+        view.saved_tab = category == SAVED_TAB;
+        view.tabs.clear();
+        for (size_t index = 0; index < std::size(TWEAK_TABS); ++index)
+        {
+            Render::SessionTab tab{TWEAK_TABS[index], 0, 0, index == SAVED_TAB};
+            for (const auto& setting : settings)
+            {
+                const bool inside = index == SAVED_TAB ? setting.durable.saved :
+                                    setting.category == TWEAK_CATEGORIES[index];
+                const ViewState state = view_state(setting);
+                tab.total += inside ? 1 : 0;
+                tab.active += inside && (tab.count_only || state == ViewState::Applied ||
+                                         state == ViewState::Already) ? 1 : 0;
+            }
+            view.tabs.push_back(tab);
+        }
+        view.rows.clear();
+        for (size_t index : rows)
+        {
+            Render::SessionRow row;
+            if (index == CLOSE_APPS_ROW)
+            {
+                const size_t count = _background_apps.selected().size();
+                row.label = "Applis à fermer au lancement";
+                row.state = count ? std::to_string(count) + (count > 1 ? " choisies" : " choisie") :
+                                    "Aucune";
+                row.action = true;
+            }
+            else
+            {
+                const auto& setting = settings[index];
+                row.label = tweak_label(index);
+                row.value = setting.adjustable ? setting.value : "";
+                row.kind = view_state(setting);
+                row.state = view.saved_tab && !setting.durable.drift ? "Gardé" :
+                            state_text(setting);
+                row.saved = setting.durable.saved;
+            }
+            view.rows.push_back(row);
+        }
+        view.empty_text = view.saved_tab ?
+            "Rien de gardé. Appuyez sur S sur un réglage actif." : "";
+        view.description = rows.empty() ? "" : rows[cursor] == CLOSE_APPS_ROW ?
+            "Entrée pour choisir les applis que Nebula ferme avant de jouer." :
+            describe(settings[rows[cursor]], rows[cursor]);
+        view.measure = !benchmark_status.empty() ? benchmark_status : latency.status();
+        const auto& apps = _closed_apps_summary;
+        view.apps = !apps.closed && !apps.skipped && !apps.failed ? "" :
+            "Applis fermées : " + std::to_string(apps.closed) +
+            (apps.skipped + apps.failed ? "  ·  restées ouvertes : " +
+             std::to_string(apps.skipped + apps.failed) : "");
+        view.message = message;
+        view.message_tone = message_tone;
+        const COORD size = console_size();
+        frame = Render::render_session(view, cursor, scroll, size.X, size.Y, _theme);
+        present(frame);
+    };
+
+    // One figure per second at most: sampling on each key made it jump.
+    const auto sample = [&]()
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (last_sample && now - last_sample < 1000)
+        {
+            return;
+        }
+        last_sample = now;
         MEMORYSTATUSEX memory{};
         memory.dwLength = sizeof(memory);
-        GlobalMemoryStatusEx(&memory);
-        const double used_ratio = memory.ullTotalPhys == 0 ? 0.0 :
-            1.0 - static_cast<double>(memory.ullAvailPhys) /
-                  static_cast<double>(memory.ullTotalPhys);
-        const ULONGLONG seconds = (GetTickCount64() - started) / 1000;
-
-        FILETIME idle{}, kernel{}, user{}, created{}, exited{}, self_kernel{}, self_user{};
-        if (GetSystemTimes(&idle, &kernel, &user) &&
-            GetProcessTimes(GetCurrentProcess(), &created, &exited,
-                            &self_kernel, &self_user)) {
+        if (GlobalMemoryStatusEx(&memory))
+        {
+            view.ram = static_cast<double>(memory.dwMemoryLoad);
+        }
+        const auto remember = [](std::vector<double>& history, double value)
+        {
+            history.push_back(value);
+            if (history.size() > 12)
+            {
+                history.erase(history.begin());
+            }
+        };
+        FILETIME idle{}, kernel{}, user{};
+        if (GetSystemTimes(&idle, &kernel, &user))
+        {
             const ULONGLONG idle_now = ticks(idle);
             const ULONGLONG total_now = ticks(kernel) + ticks(user);
-            const ULONGLONG self_now = ticks(self_kernel) + ticks(self_user);
-            if (previous_total && total_now > previous_total) {
-                const double elapsed = static_cast<double>(total_now - previous_total);
-                cpu_percent = 100.0 * (1.0 -
-                    static_cast<double>(idle_now - previous_idle) / elapsed);
-                nebula_percent = 100.0 *
-                    static_cast<double>(self_now - previous_self) / elapsed;
+            if (previous_total && total_now > previous_total)
+            {
+                view.cpu = (std::max)(0.0, (std::min)(100.0, 100.0 * (1.0 -
+                    static_cast<double>(idle_now - previous_idle) /
+                    static_cast<double>(total_now - previous_total))));
+                remember(view.cpu_history, view.cpu);
             }
             previous_idle = idle_now;
             previous_total = total_now;
-            previous_self = self_now;
         }
+        if (now - last_gpu_sample >= 2000)
+        {
+            last_gpu_sample = now;
+            view.gpu = gpu.sample();
+            if (view.gpu >= 0.0)
+            {
+                remember(view.gpu_history, view.gpu);
+            }
+        }
+        PROCESS_MEMORY_COUNTERS own{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &own, sizeof(own)))
+        {
+            view.own_usage = "Nebula " + std::to_string(
+                own.WorkingSetSize / (1024 * 1024)) + " Mo";
+        }
+    };
 
-        PROCESS_MEMORY_COUNTERS_EX own_memory{};
-        own_memory.cb = sizeof(own_memory);
-        GetProcessMemoryInfo(GetCurrentProcess(),
-                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&own_memory),
-                             sizeof(own_memory));
-
-        std::ostringstream uptime;
-        uptime << std::setfill('0') << std::setw(2) << (seconds / 3600) << ":"
-               << std::setw(2) << ((seconds / 60) % 60) << ":"
-               << std::setw(2) << (seconds % 60);
-        std::ostringstream ram;
-        ram << "RAM  " << memory_bar(used_ratio,box_width<52 ? 10 : 22) << "  "
-            << std::fixed << std::setprecision(1) << used_ratio * 100.0 << "%";
-        std::ostringstream cpu;
-        cpu << "CPU: " << std::fixed << std::setprecision(1)
-            << (std::max)(0.0, (std::min)(100.0, cpu_percent)) << "%";
-        std::ostringstream own;
-        own << "Nebula: " << std::fixed << std::setprecision(2)
-            << nebula_percent << "% CPU  /  "
-            << (own_memory.WorkingSetSize / (1024 * 1024)) << " MB";
-        const std::vector<Optimizer::TweakSetting>& settings = cached_settings;
-        const ImpactEstimate impact = estimate_impact(settings, _closed_apps_summary);
-
-        std::ostringstream frame;
-        frame_output = &frame;
-        frame_line = 0;
-        title("Active session");
-        row(cached_game_status,LIGHT_GREEN);
-        row("Time: " + uptime.str(),BRIGHT_BLACK);
-        divider();
-        row(ram.str(), LIGHT_CYAN);
-        row(cpu.str(),LIGHT_CYAN);
-        row(own.str(),BRIGHT_BLACK);
-        row(cached_game_pid ? latency.status() + "  [P] Capture 10 s" :
-            "Input-to-display: no game attached", BRIGHT_BLACK);
-        if (!benchmark_status.empty()) row(benchmark_status, LIGHT_PURPLE);
-        if (box_width < 52)
-            colored_row({{"~", LIGHT_PURPLE},
-                         {std::to_string(impact.ram_mb) + "MB  ", LIGHT_CYAN},
-                         {"C+" + std::to_string(impact.cpu_percent) + "%  ", LIGHT_GREEN},
-                         {"G+" + std::to_string(impact.gpu_percent) + "%  ", LIGHT_BLUE},
-                         {"L-" + std::to_string(impact.latency_percent) + "%", LIGHT_YELLOW}});
+    const auto fail = [&](const std::string& reason)
+    {
+        session_error = reason;
+        active = false;
+    };
+    // `changed` is the tweak just switched, or CLOSE_APPS_ROW for several.
+    const auto apply_live = [&](size_t changed)
+    {
+        value_deadline = 0;
+        say("Application en cours…", Tone::Accent);
+        draw(false);
+        const bool complete = refresh_session(_launch_path);
+        settings = _optimizer.tweak_settings();
+        if (!_optimizer.is_optimized())
+        {
+            fail(french(_optimizer.last_error()));
+        }
+        else if (!complete)
+        {
+            say("Un réglage n'a pas pu être changé", Tone::Bad);
+        }
+        else if (changed < settings.size() && settings[changed].enabled &&
+                 view_state(settings[changed]) == ViewState::NotApplied)
+        {
+            say("Enregistré : attend la prochaine session, ou ne concerne pas ce PC");
+        }
         else
-            colored_row({{"Gain ~  ", LIGHT_PURPLE},
-                         {"RAM " + std::to_string(impact.ram_mb) + " MB  ", LIGHT_CYAN},
-                         {"CPU +" + std::to_string(impact.cpu_percent) + "%  ", LIGHT_GREEN},
-                         {"GPU +" + std::to_string(impact.gpu_percent) + "%  ", LIGHT_BLUE},
-                         {"Latency -" + std::to_string(impact.latency_percent) + "%", LIGHT_YELLOW}});
-        const auto& apps = _closed_apps_summary;
-        const std::int64_t apps_ram_mb = apps.available_ram_delta_bytes / (1024 * 1024);
-        if (!_background_apps.selected().empty() || apps.closed ||
-            apps.skipped || apps.failed)
-            row("Apps: " + std::to_string(apps.closed) + " closed  " +
-                std::to_string(apps.skipped) + " skipped  " +
-                std::to_string(apps.failed) + " failed  |  RAM " +
-                (apps_ram_mb >= 0 ? "+" : "") + std::to_string(apps_ram_mb) +
-                " MB", apps.closed ? LIGHT_GREEN : BRIGHT_BLACK);
-        divider();
-        const ViewCounts counts=view_counts(settings);
-        colored_row({{"Applied " + std::to_string(counts.applied),LIGHT_GREEN},
-                     {"  |  Not applied " + std::to_string(counts.not_applied),LIGHT_YELLOW},
-                     {"  |  Failed " + std::to_string(counts.failed),LIGHT_RED}});
-        std::vector<size_t> category_tweaks;
-        if (selected_category == std::size(TWEAK_CATEGORIES)-1) {
-            for (size_t n=0;n<settings.size();++n)
-                if (settings[n].durable.saved) category_tweaks.push_back(n);
-        } else category_tweaks = tweaks_in_category(
-            settings, TWEAK_CATEGORIES[selected_category]);
-        if (selected_category == 3)
-            category_tweaks.insert(category_tweaks.begin(), CLOSE_APPS_ROW);
-        selected_tweak = move_tweak_cursor(selected_tweak, 0, category_tweaks.size());
-        if (expanded) {
-            carousel_y = screen_info.srWindow.Top + static_cast<SHORT>(frame_line);
-            if (box_width < 34) {
-                carousel.tab_columns.clear();
-                row(std::string("< ")+TWEAK_TABS[selected_category]+" >",LIGHT_PURPLE);
-            } else {
-                const std::vector<std::string> tabs = box_width < 50 ?
-                    std::vector<std::string>{"C","G","R","A","I","N","S"} :
-                    std::vector<std::string>(std::begin(TWEAK_TABS),
-                                             std::end(TWEAK_TABS));
-                carousel = make_carousel(tabs,box_margin+2);
-                carousel_row(carousel, selected_category);
-            }
-            for (size_t position = scroll;
-                 position < category_tweaks.size() && position < scroll + visible_rows;
-                 ++position) {
-                const bool selected = position == selected_tweak;
-                if (category_tweaks[position] == CLOSE_APPS_ROW)
-                    colored_row({{selected ? "> " : "  ",
-                                  selected ? LIGHT_PURPLE : BRIGHT_BLACK},
-                                 {"Close apps (" +
-                                  std::to_string(_background_apps.selected().size()) +
-                                  ")  [Enter]", selected ? LIGHT_PURPLE : LIGHT_CYAN}});
-                else tweak_row(settings[category_tweaks[position]],selected);
-            }
-            std::string marker;
-            if (!category_tweaks.empty() &&
-                category_tweaks[selected_tweak] != CLOSE_APPS_ROW) {
-                const auto& selected = settings[category_tweaks[selected_tweak]];
-                if (selected.durable.base) marker = "   BASE";
-                else if (selected.needs_validation)
-                    marker = "   NEEDS VALIDATION";
-                else if (selected.status == Optimizer::TweakStatus::Skipped)
-                    marker = "   NO TARGET";
-                else if (selected.status == Optimizer::TweakStatus::Unsupported)
-                    marker = "   UNSUPPORTED";
-                else if (selected.status == Optimizer::TweakStatus::AccessDenied)
-                    marker = "   ACCESS DENIED";
-                else if (selected.status == Optimizer::TweakStatus::Failed)
-                    marker = "   FAILED";
-                else if (selected.status == Optimizer::TweakStatus::RestartRequired)
-                    marker = "   RESTART";
-            }
-            colored_row({{TWEAK_CATEGORIES[selected_category],LIGHT_PURPLE},
-                         {"   " + std::to_string(category_tweaks.empty() ? 0 : scroll+1) +
-                          "-" + std::to_string((std::min)(scroll+visible_rows,
-                                                        category_tweaks.size())) +
-                          "/" + std::to_string(category_tweaks.size())+marker,
-                          BRIGHT_BLACK}});
+        {
+            say("Changement pris en compte", Tone::Good);
         }
-        divider();
-        if (!tweak_message.empty())
-            row(tweak_message, LIGHT_YELLOW);
-        const bool app_action = expanded && !category_tweaks.empty() &&
-            category_tweaks[selected_tweak] == CLOSE_APPS_ROW;
-        const bool selected_adjustable = expanded && !category_tweaks.empty() &&
-            !app_action && settings[category_tweaks[selected_tweak]].adjustable;
-        std::vector<SessionAction> actions;
-        actions.push_back(SessionAction::ApplyAll);
-        bool selected_saved = false;
-        if (expanded && !category_tweaks.empty() && !app_action) {
-            const auto& selected = settings[category_tweaks[selected_tweak]];
-            selected_saved = selected.durable.saved;
-            if (selected.durable.eligible &&
-                (selected.enabled || selected.durable.saved))
-                actions.push_back(SessionAction::Save);
-            if (selected.durable.saved && selected.durable.drift)
-                actions.push_back(SessionAction::Reapply);
-        }
-        if (cached_game_pid) {
-            actions.push_back(SessionAction::Capture);
-            actions.push_back(SessionAction::Benchmark);
-        }
-        actions.push_back(SessionAction::Tray);
-        actions.push_back(SessionAction::Stop);
-        action_cursor = (std::min)(action_cursor, actions.size()-1);
-        row(actions_focused ?
-            "J/K/H/L Action  Enter Select  Esc Tweaks" :
-            !expanded ? "Enter Open tweaks  Tab Actions" :
-            app_action ? "H/L Tabs  J/K Select  Enter Manage  Tab Actions  Esc Hide" :
-            selected_adjustable ?
-            "H/L Tabs  J/K Tweaks  Left/Right Value  Enter Toggle  Tab Actions" :
-            "H/L Tabs  J/K Tweaks  Left/Right Tabs  Enter Toggle  Tab Actions", WHITE);
-        std::vector<std::pair<std::string,const char*>> action_parts = {
-            {"ACTIONS  ", LIGHT_PURPLE}
-        };
-        if (box_width < 50) {
-            action_parts.push_back({std::string("< ") +
-                action_label(actions[action_cursor], selected_saved) + " >",
-                actions_focused ? BG_PURPLE BRIGHT_WHITE : LIGHT_CYAN});
-        } else {
-            for (size_t index=0; index<actions.size(); ++index)
-                action_parts.push_back({std::string(" ") +
-                    action_label(actions[index], selected_saved) + " ",
-                    actions_focused && index == action_cursor ?
-                    BG_PURPLE BRIGHT_WHITE : BG_BRIGHT_BLACK LIGHT_CYAN});
-        }
-        colored_row(action_parts);
-        bottom_border();
-        frame_output = &std::cout;
-        present_frame(frame.str(),previous_frame);
+        // Keys pressed during the wait would otherwise replay all at once.
+        drop_queued_input();
+    };
 
-        const ULONGLONG refresh_at = GetTickCount64() + 1000;
-        while (active && GetTickCount64() < refresh_at) {
-            const DWORD remaining = static_cast<DWORD>(refresh_at - GetTickCount64());
-            const DWORD wait_ms = (std::min)(remaining, DWORD{100});
-            if (input == INVALID_HANDLE_VALUE || input == nullptr ||
-                WaitForSingleObject(input, wait_ms) == WAIT_FAILED)
-                Sleep(wait_ms);
-            if (tray.stop_requested())
-                active = false;
-            bool hover_changed = false;
-            if (input != INVALID_HANDLE_VALUE && input != nullptr) {
-                for (int event_index = 0; event_index < 32; ++event_index) {
-                    INPUT_RECORD event{};
-                    DWORD available = 0;
-                    if (!PeekConsoleInputA(input, &event, 1, &available) ||
-                        !available)
-                        break;
-                    if (event.EventType == KEY_EVENT && event.Event.KeyEvent.bKeyDown)
-                        break;
-                    DWORD consumed = 0;
-                    if (!ReadConsoleInputA(input, &event, 1, &consumed) || !consumed)
-                        break;
-                    if (!mouse_enabled || !expanded ||
-                        event.EventType != MOUSE_EVENT ||
-                        event.Event.MouseEvent.dwMousePosition.Y != carousel_y)
-                        continue;
-                    const int column = event.Event.MouseEvent.dwMousePosition.X;
-                    const size_t tab = carousel_tab_at(carousel, column);
-                    if (tab < carousel.tab_columns.size() &&
-                        tab != selected_category) {
-                        selected_category = tab;
-                        selected_tweak = 0;
-                        scroll = 0;
-                        hover_changed = true;
-                    }
+    const auto advance_benchmark = [&]()
+    {
+        const auto step = [&](const char* text)
+        {
+            benchmark_status = "Test A/B " + std::to_string(benchmark_run + 1) + "/" +
+                               std::to_string(BENCHMARK_RUNS) + " : " + text +
+                               ". Revenez dans le jeu.";
+        };
+        PresentMonMetrics completed{};
+        if (busy() && latency.take_result(completed))
+        {
+            if (completed.state != PresentMonDataState::Valid)
+            {
+                benchmark_status = "Test A/B arrêté : aucune image mesurée";
+                benchmark_stage = BenchmarkStage::Idle;
+                if (!_optimizer.is_optimized() && !start_session(_launch_path, false))
+                {
+                    fail(french(_optimizer.last_error()));
                 }
             }
-            if (hover_changed)
-                break;
-            if (_kbhit()) {
-                int key = _getch();
-                if (key == 9) {
-                    actions_focused = !actions_focused;
-                    break;
+            else if (benchmark_stage == BenchmarkStage::BaselineCapture)
+            {
+                benchmark_before.push_back(completed);
+                if (!start_session(_launch_path, false))
+                {
+                    benchmark_stage = BenchmarkStage::Idle;
+                    fail(french(_optimizer.last_error()));
                 }
-                if (actions_focused) {
-                    if (key == 27 || key == 8) {
-                        actions_focused = false;
-                        break;
-                    }
-                    int direction = 0;
-                    if (key == 'j' || key == 'J' || key == 'l' || key == 'L')
-                        direction = 1;
-                    else if (key == 'k' || key == 'K' ||
-                             key == 'h' || key == 'H')
-                        direction = -1;
-                    else if (key == 0 || key == 224) {
-                        const int arrow = _getch();
-                        direction = arrow == 80 || arrow == 77 ? 1 :
-                                    arrow == 72 || arrow == 75 ? -1 : 0;
-                    }
-                    if (direction) {
-                        action_cursor = move_carousel(action_cursor,
-                                                      direction, actions.size());
-                        break;
-                    }
-                    if (key != 13) break;
-                    switch (actions[action_cursor]) {
-                    case SessionAction::ApplyAll: key = 'a'; break;
-                    case SessionAction::Save: key = 's'; break;
-                    case SessionAction::Reapply: key = 'r'; break;
-                    case SessionAction::Capture: key = 'p'; break;
-                    case SessionAction::Benchmark: key = 'b'; break;
-                    case SessionAction::Tray: key = 'm'; break;
-                    case SessionAction::Stop: key = '0'; break;
-                    }
+                else
+                {
+                    benchmark_stage = BenchmarkStage::OptimizedWarmup;
+                    benchmark_deadline = GetTickCount64() + 5000;
+                    step("avec les réglages");
                 }
-                if (key == '0')
-                    active = false;
-                else if (key == 'a' || key == 'A') {
-                    if (benchmark_stage != BenchmarkStage::Idle) {
-                        tweak_message = "Wait for the current operation";
-                        break;
-                    }
-                    SetConsoleCursorInfo(console, &original_cursor);
-                    const bool confirmed = select_menu(
-                        "Apply all compatible tweaks?",
-                        {"Cancel", "Apply all"}) == 1;
-                    SetConsoleCursorInfo(console, &hidden_cursor);
-                    previous_frame.clear();
-                    if (!confirmed) {
-                        tweak_message = "Cancelled";
-                    } else if (!_optimizer.enable_all_tweaks()) {
-                        tweak_message = "Could not save tweak settings";
-                    } else if (cached_waiting) {
-                        tweak_message = "All tweaks enabled for the next session";
-                    } else {
-                        cached_settings = _optimizer.tweak_settings();
-                        const SHORT busy_y = screen_info.srWindow.Top +
-                            static_cast<SHORT>(frame_line > 2 ? frame_line - 2 : 1);
-                        if (!apply_live_changes(busy_y)) active = false;
-                    }
-                    break;
+            }
+            else if (benchmark_stage == BenchmarkStage::OptimizedCapture)
+            {
+                benchmark_after.push_back(completed);
+                ++benchmark_run;
+                if (benchmark_run >= BENCHMARK_RUNS)
+                {
+                    benchmark_status = benchmark_comparison(benchmark_before, benchmark_after);
+                    save_benchmark_report(benchmark_before, benchmark_after,
+                        _optimizer.tweak_settings(), _optimizer.failed_tweaks());
+                    _optimizer.record_local_validation(
+                        benchmark_passed(benchmark_before, benchmark_after));
+                    benchmark_stage = BenchmarkStage::Idle;
                 }
-                else if (!expanded && (key == 13 || key == 'l' || key == 'L')) {
-                    expanded = true;
-                    break;
-                } else if (expanded && (key == 27 || key == 8)) {
-                    expanded = false;
-                    break;
-                } else if (expanded && (key == 'j' || key == 'J' ||
-                                        key == 'k' || key == 'K' ||
-                                        key == 'h' || key == 'H' ||
-                                        key == 'l' || key == 'L' ||
-                                        key == 0 || key == 224)) {
-                    int direction = 0;
-                    int category_direction = 0;
-                    int value_direction = 0;
-                    if (key == 'j' || key == 'J')
-                        direction = 1;
-                    else if (key == 'k' || key == 'K')
-                        direction = -1;
-                    else if (key == 'h' || key == 'H')
-                        category_direction = -1;
-                    else if (key == 'l' || key == 'L')
-                        category_direction = 1;
-                    else {
-                        const int arrow = _getch();
-                        direction = arrow == 80 ? 1 : (arrow == 72 ? -1 : 0);
-                        const int horizontal = arrow == 77 ? 1 :
-                                               (arrow == 75 ? -1 : 0);
-                        if (horizontal && selected_adjustable)
-                            value_direction = horizontal;
-                        else
-                            category_direction = horizontal;
-                    }
-                    if (value_direction) {
-                        const size_t index = category_tweaks[selected_tweak];
-                        if (benchmark_stage != BenchmarkStage::Idle) {
-                            tweak_message = "Wait for the current operation";
-                        } else if (!_optimizer.adjust_tweak_value(index, value_direction)) {
-                            tweak_message = "Could not save value";
-                        } else if (cached_waiting) {
-                            tweak_message = "Value saved for the next session";
-                        } else {
-                            cached_settings = _optimizer.tweak_settings();
-                            const SHORT busy_y = screen_info.srWindow.Top +
-                                static_cast<SHORT>(frame_line > 2 ? frame_line - 2 : 1);
-                            if (!apply_live_changes(busy_y)) active = false;
-                        }
-                    } else if (category_direction) {
-                        selected_category = move_carousel(
-                            selected_category, category_direction,
-                            std::size(TWEAK_CATEGORIES));
-                        selected_tweak = 0;
-                        scroll = 0;
-                    } else {
-                        selected_tweak = move_tweak_cursor(
-                            selected_tweak, direction, category_tweaks.size());
-                        scroll = scroll_to_cursor(scroll, selected_tweak,
-                                                  visible_rows);
-                    }
-                    break;
-                } else if (expanded && key == 13) {
-                    if (!category_tweaks.empty() &&
-                        category_tweaks[selected_tweak] == CLOSE_APPS_ROW) {
-                        SetConsoleCursorInfo(console, &original_cursor);
-                        if (mouse_enabled)
-                            SetConsoleMode(input, original_input_mode &
-                                                  ~ENABLE_MOUSE_INPUT &
-                                                  ~ENABLE_QUICK_EDIT_MODE);
-                        const bool added = background_apps_screen();
-                        if (mouse_enabled)
-                            SetConsoleMode(input, (original_input_mode |
-                                ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS) &
-                                ~ENABLE_QUICK_EDIT_MODE);
-                        SetConsoleCursorInfo(console, &hidden_cursor);
-                        if (added &&
-                            ((!cached_has_game && !cached_waiting) ||
-                             cached_game_running)) {
-                            const auto result = _background_apps.close_selected(_launch_path);
-                            _closed_apps_summary.closed += result.closed;
-                            _closed_apps_summary.skipped += result.skipped;
-                            _closed_apps_summary.failed += result.failed;
-                            _closed_apps_summary.available_ram_delta_bytes +=
-                                result.available_ram_delta_bytes;
-                        }
-                        previous_frame.clear();
-                    } else if (benchmark_stage != BenchmarkStage::Idle) {
-                        tweak_message = "Wait for the current operation";
-                    } else if (category_tweaks.empty() ||
-                        !_optimizer.toggle_tweak(category_tweaks[selected_tweak])) {
-                        tweak_message = "Could not save tweak settings";
-                    } else if (cached_waiting) {
-                        tweak_message = "Saved for the next session";
-                    } else {
-                        cached_settings = _optimizer.tweak_settings();
-                        const SHORT busy_y = screen_info.srWindow.Top +
-                            static_cast<SHORT>(frame_line > 2 ? frame_line - 2 : 1);
-                        if (!apply_live_changes(busy_y)) active = false;
-                    }
-                    break;
-                } else if (expanded && (key == 's' || key == 'S' ||
-                                        key == 'r' || key == 'R')) {
-                    if (category_tweaks.empty()) { tweak_message="No tweak selected"; break; }
-                    const size_t index=category_tweaks[selected_tweak];
-                    if (index == CLOSE_APPS_ROW) {
-                        tweak_message="Press Enter to manage apps"; break;
-                    }
-                    const auto& item=settings[index];
-                    const bool reapply=key=='r' || key=='R';
-                    if (!item.durable.eligible || (!item.enabled && !item.durable.saved)) {
-                        tweak_message="Enable a durable tweak first"; break;
-                    }
-                    if (reapply && (!item.durable.saved || !item.durable.drift)) {
-                        tweak_message="No saved drift to reapply"; break;
-                    }
-                    if (!reapply && item.durable.saved) {
-                        tweak_message=_optimizer.unsave_tweak(index) ?
-                            "Unsaved; Windows value kept" : "Could not unsave";
-                        break;
-                    }
-                    const bool sensitive=index==28 || index==37 || index==39 ||
-                        index==40 || index==41 || index==44 ||
-                        (index>=47 && index<=50) || index==54 || index==55 ||
-                        index==57 || index==58 || index==59;
-                    bool confirmed=!sensitive;
-                    if (sensitive) {
-                        SetConsoleCursorInfo(console, &original_cursor);
-                        confirmed=select_menu("Save permanently?",
-                                              {"Cancel", "Save"}) == 1;
-                        SetConsoleCursorInfo(console, &hidden_cursor);
-                        previous_frame.clear();
-                    }
-                    if (!confirmed) { tweak_message="Cancelled"; break; }
-                    _optimizer.restore();
-                    if (!_optimizer.restoration_succeeded()) {
-                        tweak_message="Restore incomplete; save blocked";
-                        active=false; break;
-                    }
-                    const bool saved=reapply ?
-                        _optimizer.reapply_saved_tweak(index,_launch_path,confirmed,
-                            index==28 ? confirm_display_mode : nullptr) :
-                        _optimizer.save_tweak(index,_launch_path,confirmed,
-                            index==28 ? confirm_display_mode : nullptr);
-                    previous_frame.clear();
-                    if (!_optimizer.optimize(_launch_path,false)) {
-                        tweak_message="Session could not restart"; active=false;
-                    } else tweak_message=saved ? "Saved" :
-                        ("Save failed: " + _optimizer.saved_error());
-                    break;
-                } else if (key == 'p' || key == 'P') {
-                    latency.start(cached_game_pid);
-                    break;
-                } else if ((key == 'b' || key == 'B') &&
-                           benchmark_stage == BenchmarkStage::Idle) {
-                    if (_launch_path.empty() || !cached_game_pid) {
-                        benchmark_status = "A/B needs an active game profile";
-                        break;
-                    }
-                    PresentMonMetrics stale{};
-                    latency.take_result(stale);
-                    benchmark_pid = cached_game_pid;
-                    benchmark_run = 0;
-                    benchmark_before.clear(); benchmark_after.clear();
+                else
+                {
                     _optimizer.restore();
                     benchmark_stage = BenchmarkStage::BaselineWarmup;
                     benchmark_deadline = GetTickCount64() + 5000;
-                    benchmark_status = "A/B: baseline warm-up 1/5";
-                    break;
-                } else if ((key == 'm' || key == 'M') && console_window) {
-                    ShowWindow(console_window, SW_HIDE);
-                    break;
+                    step("sans les réglages");
                 }
+            }
+        }
+        if (GetTickCount64() < benchmark_deadline)
+        {
+            return;
+        }
+        if (benchmark_stage == BenchmarkStage::BaselineWarmup && latency.start(benchmark_pid))
+        {
+            benchmark_stage = BenchmarkStage::BaselineCapture;
+        }
+        else if (benchmark_stage == BenchmarkStage::OptimizedWarmup &&
+                 latency.start(benchmark_pid))
+        {
+            benchmark_stage = BenchmarkStage::OptimizedCapture;
+        }
+    };
+
+    const auto manage_apps = [&]()
+    {
+        const bool added = background_apps_screen();
+        if (!added || (!waiting && game_pid && !_optimizer.is_game_running()))
+        {
+            return;
+        }
+        show_notice("Applis à fermer", "Fermeture des applis choisies…");
+        const auto result = _background_apps.close_selected(_launch_path);
+        _closed_apps_summary.closed += result.closed;
+        _closed_apps_summary.skipped += result.skipped;
+        _closed_apps_summary.failed += result.failed;
+        drop_queued_input();
+    };
+    const auto toggle = [&]()
+    {
+        const std::vector<size_t> rows = current_rows();
+        if (cursor >= rows.size())
+        {
+            return;
+        }
+        if (rows[cursor] == CLOSE_APPS_ROW)
+        {
+            manage_apps();
+        }
+        else if (busy())
+        {
+            say("Attendez la fin du test A/B");
+        }
+        else if (!_optimizer.toggle_tweak(rows[cursor]))
+        {
+            say("Choix non enregistré", Tone::Bad);
+        }
+        else if (waiting)
+        {
+            settings = _optimizer.tweak_settings();
+            say("Choix enregistré pour la prochaine session", Tone::Good);
+        }
+        else
+        {
+            apply_live(rows[cursor]);
+        }
+    };
+    const auto adjust = [&](int direction)
+    {
+        const std::vector<size_t> rows = current_rows();
+        if (cursor >= rows.size() || rows[cursor] == CLOSE_APPS_ROW ||
+            !settings[rows[cursor]].adjustable)
+        {
+            say("Ce réglage n'a pas de valeur à changer");
+        }
+        else if (busy())
+        {
+            say("Attendez la fin du test A/B");
+        }
+        else if (!_optimizer.adjust_tweak_value(rows[cursor], direction))
+        {
+            say("Valeur non enregistrée", Tone::Bad);
+        }
+        else
+        {
+            settings = _optimizer.tweak_settings();
+            if (waiting)
+            {
+                say("Valeur enregistrée pour la prochaine session", Tone::Good);
+            }
+            else if (settings[rows[cursor]].enabled)
+            {
+                // Applied once the user stops changing it.
+                value_deadline = GetTickCount64() + 400;
+            }
+        }
+    };
+    const auto enable_all = [&]()
+    {
+        if (busy())
+        {
+            say("Attendez la fin du test A/B");
+            return;
+        }
+        const size_t already = view_counts(settings).already;
+        if (select_menu("Tout activer ?", {"Annuler", "Tout activer"}, 0,
+                "Les réglages compatibles seront activés. Les " + std::to_string(already) +
+                " déjà optimisés ne seront pas touchés.") != 1)
+        {
+            return;
+        }
+        if (!_optimizer.enable_all_tweaks())
+        {
+            say("Choix non enregistrés", Tone::Bad);
+            return;
+        }
+        settings = _optimizer.tweak_settings();
+        if (waiting)
+        {
+            say("Tout est activé pour la prochaine session", Tone::Good);
+            return;
+        }
+        apply_live(CLOSE_APPS_ROW);
+    };
+    const auto keep = [&](bool reapply)
+    {
+        const std::vector<size_t> rows = current_rows();
+        if (cursor >= rows.size() || rows[cursor] == CLOSE_APPS_ROW)
+        {
+            say("Choisissez d'abord un réglage");
+            return;
+        }
+        const size_t index = rows[cursor];
+        const Optimizer::TweakSetting item = settings[index];
+        if (busy() || waiting)
+        {
+            say(waiting ? "Attendez que le jeu soit lancé" : "Attendez la fin du test A/B");
+            return;
+        }
+        if (!item.durable.eligible)
+        {
+            say("Ce réglage ne peut pas être gardé");
+            return;
+        }
+        if (reapply && (!item.durable.saved || !item.durable.drift))
+        {
+            say("Rien à réappliquer sur ce réglage");
+            return;
+        }
+        if (!reapply && item.durable.saved)
+        {
+            const int choice = select_menu("Ne plus garder ce réglage ?",
+                {"Annuler", "Remettre la valeur d'avant", "Laisser la valeur actuelle"}, 0,
+                tweak_label(index));
+            if (choice < 1)
+            {
+                return;
+            }
+            if (choice == 1 ? !_optimizer.unsave_and_restore(index) :
+                              !_optimizer.unsave_tweak(index))
+            {
+                say("Impossible de ne plus garder ce réglage", Tone::Bad);
+            }
+            else if (choice == 1)
+            {
+                apply_live(CLOSE_APPS_ROW);
+            }
+            else
+            {
+                say("Plus gardé. La valeur de Windows ne change pas.", Tone::Good);
+            }
+            return;
+        }
+        if (!reapply && !item.enabled)
+        {
+            say("Activez d'abord ce réglage");
+            return;
+        }
+        if (needs_save_confirmation(index) &&
+            select_menu("Garder ce réglage ?", {"Annuler", "Garder"}, 0,
+                tweak_label(index) + " restera actif même après l'arrêt de Nebula.") != 1)
+        {
+            return;
+        }
+        say("Enregistrement…", Tone::Accent);
+        draw(false);
+        value_deadline = 0;
+        bool saved = false;
+        {
+            const std::lock_guard<std::mutex> lock(_session_mutex);
+            if (_shutting_down.load())
+            {
+                return;
+            }
+            _optimizer.restore();
+            if (!_optimizer.restoration_succeeded())
+            {
+                fail(french(_optimizer.restoration_status()));
+                return;
+            }
+            auto* const confirm = changes_display(index) ? &Tui::confirm_display_mode : nullptr;
+            saved = reapply ?
+                _optimizer.reapply_saved_tweak(index, _launch_path, true, confirm) :
+                _optimizer.save_tweak(index, _launch_path, true, confirm);
+        }
+        if (saved)
+        {
+            say("Réglage gardé après l'arrêt", Tone::Good);
+        }
+        else
+        {
+            say("Non gardé : " + french(_optimizer.saved_error()), Tone::Bad);
+        }
+        if (!start_session(_launch_path, false))
+        {
+            fail(french(_optimizer.last_error()));
+        }
+        settings = _optimizer.tweak_settings();
+        drop_queued_input();
+    };
+    const auto capture = [&]()
+    {
+        if (busy() || latency.running())
+        {
+            say("Une mesure est déjà en cours");
+        }
+        else if (!game_pid)
+        {
+            say("Lancez d'abord un jeu");
+        }
+        else
+        {
+            benchmark_status.clear();
+            latency.start(game_pid);
+        }
+    };
+    const auto benchmark = [&]()
+    {
+        if (busy() || latency.running())
+        {
+            say("Une mesure est déjà en cours");
+            return;
+        }
+        if (_launch_path.empty() || !game_pid)
+        {
+            say("Lancez d'abord un jeu depuis un profil");
+            return;
+        }
+        PresentMonMetrics stale{};
+        latency.take_result(stale);
+        benchmark_pid = game_pid;
+        benchmark_run = 0;
+        benchmark_before.clear();
+        benchmark_after.clear();
+        value_deadline = 0;
+        _optimizer.restore();
+        benchmark_stage = BenchmarkStage::BaselineWarmup;
+        benchmark_deadline = GetTickCount64() + 5000;
+        benchmark_status = "Test A/B : revenez dans le jeu. Durée : environ 3 minutes.";
+    };
+
+    std::function<void(wchar_t)> shortcut;
+    const auto action_menu = [&]()
+    {
+        const std::vector<size_t> rows = current_rows();
+        std::vector<wchar_t> keys;
+        ListView menu;
+        menu.title = "Actions";
+        const auto add = [&](wchar_t key, const std::string& label, const char* hint)
+        {
+            keys.push_back(key);
+            menu.items.push_back({label, hint, Tone::Muted, ""});
+        };
+        add(L'a', "Tout activer", "A");
+        if (cursor < rows.size() && rows[cursor] != CLOSE_APPS_ROW)
+        {
+            const auto& item = settings[rows[cursor]];
+            if (item.durable.saved)
+            {
+                add(L's', "Ne plus garder ce réglage", "S");
+            }
+            else if (item.durable.eligible && item.enabled)
+            {
+                add(L's', "Garder ce réglage après l'arrêt", "S");
+            }
+            if (item.durable.saved && item.durable.drift)
+            {
+                add(L'r', "Réappliquer ce réglage", "R");
+            }
+        }
+        if (game_pid)
+        {
+            add(L'p', "Mesurer les images (10 s)", "P");
+            add(L'b', "Test A/B : avec et sans réglages", "B");
+        }
+        add(L'm', "Réduire Nebula", "M");
+        add(L'q', "Arrêter et restaurer", "Q");
+        const int choice = select_list(menu);
+        if (choice >= 0)
+        {
+            shortcut(keys[static_cast<size_t>(choice)]);
+        }
+    };
+    shortcut = [&](wchar_t letter)
+    {
+        switch (letter)
+        {
+        case L'q': case L'0': active = false; break;
+        case L'a': enable_all(); break;
+        case L's': keep(false); break;
+        case L'r': keep(true); break;
+        case L'p': capture(); break;
+        case L'b': benchmark(); break;
+        case L'm': hide_window(); break;
+        // '=' is the unshifted '+' key on French and US keyboards.
+        case L'+': case L'=': adjust(1); break;
+        case L'-': adjust(-1); break;
+        case L' ': toggle(); break;
+        default: break;
+        }
+    };
+    const auto handle = [&](const InputEvent& event)
+    {
+        if (event.kind == InputEvent::Kind::Click)
+        {
+            if (event.position.Y == frame.tabs_line)
+            {
+                for (size_t tab = 0; tab < frame.tabs.size(); ++tab)
+                {
+                    if (event.position.X >= frame.tabs[tab].first &&
+                        event.position.X < frame.tabs[tab].second)
+                    {
+                        select_category(tab);
+                    }
+                }
+            }
+            return;
+        }
+        const wchar_t letter = event.character;
+        if (event.key == VK_UP || letter == L'k')
+        {
+            cursor = move_tweak_cursor(cursor, -1, current_rows().size());
+        }
+        else if (event.key == VK_DOWN || letter == L'j')
+        {
+            cursor = move_tweak_cursor(cursor, 1, current_rows().size());
+        }
+        else if (event.key == VK_LEFT || letter == L'h')
+        {
+            select_category(move_carousel(category, -1, std::size(TWEAK_TABS)));
+        }
+        else if (event.key == VK_RIGHT || letter == L'l')
+        {
+            select_category(move_carousel(category, 1, std::size(TWEAK_TABS)));
+        }
+        else if (event.key == VK_RETURN)
+        {
+            toggle();
+        }
+        else if (event.key == VK_TAB || event.key == VK_ESCAPE)
+        {
+            action_menu();
+        }
+        else
+        {
+            shortcut(letter);
+        }
+    };
+
+    bool background = false;
+    while (active)
+    {
+        if (_shutting_down.load() || tray.quit_requested() || tray.take_stop())
+        {
+            break;
+        }
+        if (tray.show_requested())
+        {
+            show_window();
+        }
+        const bool running = _optimizer.is_game_running();
+        const bool has_game = _optimizer.has_game_process();
+        waiting = _optimizer.is_waiting_for_game();
+        game_pid = _optimizer.game_pid();
+        if ((has_game || waiting) && !running)
+        {
+            game_ended = true;
+            break;
+        }
+        // During an A/B baseline the engine has let go of the game.
+        const DWORD watched_pid = game_pid ? game_pid : busy() ? benchmark_pid : 0;
+        if (watched_pid != game_handle_pid)
+        {
+            if (game)
+            {
+                CloseHandle(game);
+            }
+            game = watched_pid ? OpenProcess(SYNCHRONIZE, FALSE, watched_pid) : nullptr;
+            game_handle_pid = watched_pid;
+        }
+        if (game && WaitForSingleObject(game, 0) == WAIT_OBJECT_0)
+        {
+            game_ended = true;
+            break;
+        }
+        latency.poll();
+        advance_benchmark();
+        if (value_deadline && GetTickCount64() >= value_deadline)
+        {
+            apply_live(CLOSE_APPS_ROW);
+        }
+        if (!active)
+        {
+            break;
+        }
+        if (message_until && GetTickCount64() >= message_until)
+        {
+            message.clear();
+            message_until = 0;
+        }
+
+        const bool hidden = window_hidden();
+        if (hidden || process_in_front(watched_pid))
+        {
+            if (!background)
+            {
+                background = true;
+                gpu.close();
+                if (!hidden)
+                {
+                    settings = _optimizer.tweak_settings();
+                    draw(true);
+                }
+                self_qos.set_background(true);
+                // Hands unused memory back once, not on a timer.
+                K32EmptyWorkingSet(GetCurrentProcess());
+            }
+            // The game closing, a tray command or another window coming to front
+            // all wake this. The 30 s limit only serves the engine's own guards.
+            const bool measuring = busy() || latency.running() || value_deadline;
+            wait_for_any({game, tray.wake()}, measuring ? 250 : game ? 30000 : 2000);
+            continue;
+        }
+        if (background)
+        {
+            background = false;
+            self_qos.set_background(false);
+            previous_total = 0;
+            last_sample = 0;
+        }
+
+        settings = _optimizer.tweak_settings();
+        sample();
+        draw(false);
+        const ULONGLONG refresh_at = GetTickCount64() + 1000;
+        while (true)
+        {
+            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG until = value_deadline ? (std::min)(refresh_at, value_deadline) :
+                                                     refresh_at;
+            if (now >= until || size_changed())
+            {
+                break;
+            }
+            wait_for_any({input, tray.wake(), game},
+                         static_cast<DWORD>((std::min)(until - now, ULONGLONG{250})));
+            bool handled = false;
+            InputEvent event;
+            while (active && next_input(event))
+            {
+                handle(event);
+                handled = true;
+            }
+            if (handled || tray.stop_pending() || !active || process_in_front(watched_pid) ||
+                (game && WaitForSingleObject(game, 0) == WAIT_OBJECT_0))
+            {
+                break;
             }
         }
     }
 
-    _optimizer.restore();
-    if (_optimizer.restoration_succeeded() && !_restore_notice_sent.exchange(true))
-        tray.notify_restored();
+    if (game)
+    {
+        CloseHandle(game);
+    }
+    _dialog_tick = nullptr;
+    if (!_shutting_down.load())
+    {
+        show_notice("Arrêt", "Restauration de vos réglages…");
+        const std::lock_guard<std::mutex> lock(_session_mutex);
+        _optimizer.restore();
+        const bool restored = _optimizer.restoration_succeeded();
+        if (restored && !_restore_notice_sent.exchange(true))
+        {
+            tray.notify(L"Vos réglages d'origine sont remis.");
+        }
+        const std::string status = french(_optimizer.restoration_status());
+        set_home_message(session_error.empty() ? status :
+                             "Session arrêtée : " + session_error + ". " + status,
+                         restored && session_error.empty() ? Tone::Good : Tone::Bad);
+        if (mouse_enabled)
+        {
+            SetConsoleMode(input, input_mode);
+        }
+    }
+    tray.set_active(false);
     _suppress_auto_attach = !game_ended && !_launch_path.empty();
-    if (mouse_enabled)
-        SetConsoleMode(input, original_input_mode);
-    SetConsoleCursorInfo(console, &original_cursor);
     if (original_thread_priority != THREAD_PRIORITY_ERROR_RETURN)
+    {
         SetThreadPriority(GetCurrentThread(), original_thread_priority);
+    }
     _current_screen = STARTUP;
 }
 
 void Tui::run()
 {
-    while (_is_running) {
-        switch (_current_screen) {
+    while (_is_running)
+    {
+        switch (_current_screen)
+        {
         case STARTUP: startup_screen(); break;
         case PROFILE_SELECT: profiles_screen(); break;
         case CREATE_PROFILE: create_profile_screen(); break;
         case LAUNCH_GAME: launch_current_mode(); break;
         case OPTIMIZATION_MONITOR: optimization_monitor_screen(); break;
         case EXIT:
-            _optimizer.restore();
-            clear_screen();
-            std::cout << LIGHT_PURPLE << "\n  Nebula closed.\n\n" << RESET;
-            _is_running = false;
-            break;
-        default:
-            _optimizer.restore();
+            show_notice("NEBULA", "Fermeture…");
             _is_running = false;
             break;
         }

@@ -27,8 +27,7 @@ int main()
         { std::ifstream file(std::string(unique)+"\\baseline.json"); file >> first; }
         okay = first.at("gpu_preference").at("first").is_null() && okay;
         okay = first.at("game_dvr").contains("baseline") &&
-               first.at("game_dvr").contains("baseline_targets") &&
-               saved.restore_baseline("") && okay;
+               first.at("game_dvr").contains("baseline_targets") && okay;
         okay = saved.scan("") && okay;
         nlohmann::json second;
         { std::ifstream file(std::string(unique)+"\\baseline.json"); file >> second; }
@@ -48,37 +47,56 @@ int main()
                  !reopened.info(candidate).saved && okay;
         }
     }
+    const std::string key_path="Software\\NebulaOptimizerSavedTest";
+    const auto write_value=[&](DWORD value)
     {
-        const std::string directory=std::string(unique)+"\\restore-test";
+        RegSetKeyValueA(HKEY_CURRENT_USER,key_path.c_str(),"Value",REG_DWORD,
+                        &value,sizeof(value));
+    };
+    const auto read_value=[&]()
+    {
+        DWORD value=0xffffffff,size=sizeof(value);
+        RegGetValueA(HKEY_CURRENT_USER,key_path.c_str(),"Value",RRF_RT_REG_DWORD,
+                     nullptr,&value,&size);
+        return value;
+    };
+    const auto bytes=[](DWORD value)
+    {
+        const auto* first=reinterpret_cast<const unsigned char*>(&value);
+        return std::vector<unsigned char>(first,first+sizeof(value));
+    };
+    // Unsave restores the first recorded value, only over Nebula's own value.
+    const auto scenario=[&](const char* name,DWORD current,DWORD expected,bool reapply)
+    {
+        const std::string directory=std::string(unique)+"\\"+name;
         std::filesystem::create_directories(directory);
-        const std::string key_path="Software\\NebulaOptimizerBaselineTest";
-        HKEY key=nullptr;
-        DWORD current=22;
-        RegCreateKeyExA(HKEY_CURRENT_USER,key_path.c_str(),0,nullptr,0,
-                        KEY_SET_VALUE|KEY_QUERY_VALUE,nullptr,&key,nullptr);
-        RegSetValueExA(key,"Value",0,REG_DWORD,
-            reinterpret_cast<const BYTE*>(&current),sizeof(current));
-        RegCloseKey(key);
-        DWORD baseline=11;
-        std::vector<unsigned char> bytes(reinterpret_cast<unsigned char*>(&baseline),
-            reinterpret_cast<unsigned char*>(&baseline)+sizeof(baseline));
-        nlohmann::json target={{"kind","registry"},{"root","HKCU"},
+        const nlohmann::json item={{"kind","registry"},{"root","HKCU"},
             {"path",key_path},{"name","Value"},
-            {"desired",{{"exists",true},{"type",REG_DWORD},{"data",bytes}}}};
-        nlohmann::json file={{"_meta",{{"complete",true}}},
-            {"game_dvr",{{"baseline",nlohmann::json::array({target["desired"]})},
-                          {"baseline_targets",nlohmann::json::array({target})}}}};
-        { std::ofstream out(directory+"\\baseline.json"); out << file.dump(2); }
+            {"before",{{"exists",true},{"type",REG_DWORD},{"data",bytes(11)}}},
+            {"desired",{{"exists",true},{"type",REG_DWORD},{"data",bytes(22)}}}};
+        {
+            std::ofstream out(directory+"\\saved.json");
+            out << nlohmann::json{{"game_dvr",{{"targets",nlohmann::json::array({item})}}}}.dump();
+        }
+        {
+            // A damaged scan is only informative and must not block anything.
+            std::ofstream out(directory+"\\baseline.json");
+            out << "{broken";
+        }
+        write_value(current);
         SavedTweaks saved(directory);
-        okay=saved.has_baseline() && saved.restore_baseline("") && okay;
-        key=nullptr; DWORD size=sizeof(current),type=0; current=0;
-        okay=RegOpenKeyExA(HKEY_CURRENT_USER,key_path.c_str(),0,KEY_QUERY_VALUE,&key)==ERROR_SUCCESS &&
-            RegQueryValueExA(key,"Value",nullptr,&type,
-                reinterpret_cast<BYTE*>(&current),&size)==ERROR_SUCCESS &&
-            type==REG_DWORD && current==baseline && okay;
-        if (key) RegCloseKey(key);
-        RegDeleteTreeA(HKEY_CURRENT_USER,key_path.c_str());
-    }
+        bool passed=saved.recover() && !saved.blocked();
+        if (reapply)
+        {
+            passed=saved.reapply(2,"",true) && read_value()==22 && passed;
+        }
+        passed=saved.remove_and_restore(2) && passed;
+        return passed && read_value()==expected && !saved.info(2).saved;
+    };
+    okay=scenario("own",22,11,false) && okay;
+    okay=scenario("external",33,33,false) && okay;
+    okay=scenario("drift",33,11,true) && okay;
+    RegDeleteTreeA(HKEY_CURRENT_USER,key_path.c_str());
     std::filesystem::remove_all(std::filesystem::path(unique));
     if (!okay) std::cerr << "Saved scan test failed\n";
     return okay ? 0 : 3;

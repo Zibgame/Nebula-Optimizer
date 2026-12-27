@@ -1,6 +1,5 @@
 #pragma once
 
-#include "tui_colors.hpp"
 #include "json.hpp"
 #include "optimizer.hpp"
 
